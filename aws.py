@@ -184,19 +184,21 @@ class CharmCloudManager:
             instance_types=None,
             spot_allocation_strategy='price-capacity-optimized',
             fleet_type='instant',
-            subnet_ids=None
+            subnet_ids=None,
+            gpu_enabled=False
     ):
         """
         Launch an EC2 Fleet with a mix of on-demand and spot instances.
         
         Args:
             launch_template_id (str): ID of the launch template to use
-            total_target_capacity (int): Total number of instances to launch
+            total_target_capacity (int): Total target capacity (instances, vCPUs, or GPUs)
             on_demand_count (int): Number of on-demand instances (rest will be spot)
             instance_types (list): List of instance types to consider
             spot_allocation_strategy (str): Strategy for allocating spot instances
             fleet_type (str): Type of fleet ('instant', 'request', or 'maintain')
             subnet_ids (list): List of subnet IDs to launch instances in
+            gpu_enabled (bool): If True, use GPU count for target capacity, otherwise use vCPU count
             
         Returns:
             dict: Contains fleet response and detailed information about launched 
@@ -204,8 +206,48 @@ class CharmCloudManager:
         """
         ec2_client = boto3.client('ec2', region_name=self.region_name)
         
+        # When gpu_enabled=True, total_target_capacity represents total GPU count
+        # We need to calculate the equivalent number of instances needed
+        if gpu_enabled and instance_types:
+            # Check if any of the instance types have GPUs
+            gpu_info = self.get_gpus(instance_types)
+            has_gpu_instances = any(gpu_count > 0 for gpu_count in gpu_info.values())
+            
+            if has_gpu_instances:
+                # For GPU instances, calculate required instances from target GPU count
+                # Use the first GPU instance type to estimate
+                gpu_instance_types = [itype for itype in instance_types if gpu_info.get(itype, 0) > 0]
+                if gpu_instance_types:
+                    # Use the first GPU instance type for calculation
+                    gpus_per_instance = gpu_info[gpu_instance_types[0]]
+                    target_instances = max(1, total_target_capacity // gpus_per_instance)
+                    if total_target_capacity % gpus_per_instance != 0:
+                        target_instances += 1  # Round up to ensure we get at least the target GPU count
+                    
+                    print(f"GPU-enabled mode: targeting {total_target_capacity} GPUs")
+                    print(f"Estimated {target_instances} instances needed ({gpus_per_instance} GPUs per instance)")
+                    
+                    # Update target capacity to be instance count
+                    actual_target_capacity = target_instances
+                    target_capacity_unit_type = 'units'
+                else:
+                    # No GPU instances found, fall back to vCPU mode
+                    actual_target_capacity = total_target_capacity
+                    target_capacity_unit_type = 'vcpu'
+                    print(f"No GPU instances found, using vCPU mode")
+            else:
+                # No GPU instances detected
+                actual_target_capacity = total_target_capacity
+                target_capacity_unit_type = 'vcpu'
+                print(f"No GPU instances detected, using vCPU mode")
+        else:
+            # Standard vCPU mode
+            actual_target_capacity = total_target_capacity
+            target_capacity_unit_type = 'vcpu'
+            print(f"Using vCPU count for target capacity")
+        
         # Calculate spot count
-        spot_count = max(0, total_target_capacity - on_demand_count)
+        spot_count = max(0, actual_target_capacity - on_demand_count)
         
         # Create overrides for each instance type if specified
         launch_template_configs = []
@@ -236,12 +278,12 @@ class CharmCloudManager:
                     'LaunchTemplateId': launch_template_id,
                     'Version': '$Latest'
                 },
-                "Overrides": [{
-                    "InstanceRequirements": {  # REQUIRED when using vCPU capacity
-                        "VCpuCount": { "Min": 2, "Max": 128 },
-                        "MemoryMiB": { "Min": 2048 },
-                    }
-                }]
+                #"Overrides": [{
+                #    "InstanceRequirements": {  # REQUIRED when using vCPU capacity
+                #        "VCpuCount": { "Min": 2, "Max": 128 },
+                #        "MemoryMiB": { "Min": 2048 },
+                #    }
+                #}]
             }
             
             # Add subnet overrides if multiple subnets specified
@@ -262,12 +304,12 @@ class CharmCloudManager:
         fleet_specs = {
             'LaunchTemplateConfigs': launch_template_configs,
             'TargetCapacitySpecification': {
-                'TargetCapacityUnitType': 'vcpu',
-                'TotalTargetCapacity': total_target_capacity,
+                'TargetCapacityUnitType': target_capacity_unit_type,
+                'TotalTargetCapacity': actual_target_capacity,
                 'OnDemandTargetCapacity': on_demand_count,
                 'SpotTargetCapacity': spot_count,
-                # Default is spot, but we specify exact counts
-                'DefaultTargetCapacityType': 'spot'  
+                # Set default to on-demand to prioritize on-demand allocation
+                'DefaultTargetCapacityType': 'spot',
             },
             'Type': fleet_type
         }
@@ -275,14 +317,16 @@ class CharmCloudManager:
         # Add spot options
         if spot_count > 0:
             fleet_specs['SpotOptions'] = {
-                'AllocationStrategy': 'price-capacity-optimized',  # Better for price per vCPU
+                'AllocationStrategy': spot_allocation_strategy,  # Better for price per unit (vCPU/GPU)
                 'InstanceInterruptionBehavior': 'terminate'
             }
         
         # Add on-demand options
         if on_demand_count > 0:
             fleet_specs['OnDemandOptions'] = {
-                'AllocationStrategy': 'lowest-price'  # Optimizes for lowest price per vCPU
+                'AllocationStrategy': 'lowest-price',  # Prioritizes instance types in order specified
+                'SingleInstanceType': False,  # Allow multiple instance types
+                'MinTargetCapacity': max(1, on_demand_count)  # Ensure minimum on-demand capacity
             }
         
         try:
@@ -341,7 +385,7 @@ class CharmCloudManager:
                 print(instances_info['all_instances'])
             # For non-instant fleets, use describe_fleet_instances
             else:
-                time.sleep(20)
+                time.sleep(60)
                 fleet_instances = ec2_client.describe_fleet_instances(
                     FleetId=fleet_id
                 )
@@ -449,8 +493,10 @@ class CharmCloudManager:
                 instances_info['detailed_instances'] = detailed_info
             
             vcpus_map = self.get_vcpus(unique_instance_types)
+            gpus_map = self.get_gpus(unique_instance_types)
             for instance in instances_info['detailed_instances']:
                 instance['vcpus'] = vcpus_map.get(instance['instance_type'], -1)
+                instance['gpus'] = gpus_map.get(instance['instance_type'], 0)
 
             # Calculate and print total cost per hour
             # total_cost_per_hour = self.calculate_fleet_cost(instances_info['detailed_instances'])
@@ -460,6 +506,17 @@ class CharmCloudManager:
             # print(f"Estimated cost per month (30 days): ${total_cost_per_hour * 24 * 30:.2f}")
 
             self.active_instances = instances_info['detailed_instances']  # Save active instances
+
+            # Validate that we have the required on-demand instances
+            actual_on_demand = len([i for i in self.active_instances if i['lifecycle'] == 'on-demand'])
+            if on_demand_count > 0 and actual_on_demand == 0:
+                print(f"WARNING: No on-demand instances were allocated despite requesting {on_demand_count}")
+                print("This may cause issues with master node selection. Consider:")
+                print("1. Checking instance type availability in your region")
+                print("2. Using less restrictive instance requirements")
+                print("3. Increasing your on-demand capacity or budget limits")
+            elif actual_on_demand < on_demand_count:
+                print(f"WARNING: Only {actual_on_demand} on-demand instances allocated (requested {on_demand_count})")
 
             return fleet_id
         
@@ -495,6 +552,41 @@ class CharmCloudManager:
                 instance_vcpus[type_name] = vcpu_count
         
         return instance_vcpus
+    
+    def get_gpus(self, instance_types):
+        """
+        Get the number of GPUs for the specified instance types.
+        
+        Args:
+            instance_types (list): List of EC2 instance types
+            
+        Returns:
+            dict: Mapping of instance type to GPU count
+        """
+        ec2 = boto3.client('ec2', region_name=self.region_name)
+
+        # Prepare the request parameters
+        params = {}
+        if instance_types:
+            params['InstanceTypes'] = instance_types
+        
+        # Get instance type information
+        instance_gpus = {}
+        paginator = ec2.get_paginator('describe_instance_types')
+        
+        for page in paginator.paginate(**params):
+            for instance_type in page['InstanceTypes']:
+                type_name = instance_type['InstanceType']
+                gpu_count = 0
+                
+                # Check if the instance has GPUs
+                if 'GpuInfo' in instance_type and 'Gpus' in instance_type['GpuInfo']:
+                    for gpu in instance_type['GpuInfo']['Gpus']:
+                        gpu_count += gpu.get('Count', 0)
+                
+                instance_gpus[type_name] = gpu_count
+        
+        return instance_gpus
     
     def get_instance_pricing(self, instance_types, region='us-east-2'):
         """
@@ -733,29 +825,37 @@ class CharmCloudManager:
             print(f"  {cost_type}: {details['count']}x @ ${details['unit_cost']:.4f}/hr = ${details['total_cost']:.4f}/hr")
         
         return total_cost
-    
-    async def write_nodelist_file(self, filename):
+
+    async def write_nodelist_file(self, filename, gpu_enabled=False):
         """
         Write a nodelist file for Charm++ to an instance.
         
         Args:
             filename (str): Path where the nodelist file should be created
+            gpu_enabled (bool): If True, use GPU count instead of vCPU count
             
         Returns:
             str: Instance ID of the master node
         """
         nodelist_str = ''
         updated_instances = []
+        master = None
         for instance in self.active_instances:
-            if instance['lifecycle'] == 'on-demand':
+            # Use GPU count if gpu_enabled and instance has GPUs, otherwise use vCPUs
+            if gpu_enabled and instance.get('gpus', 0) > 0:
+                slots = instance['gpus']
+            else:
+                slots = instance['vcpus']
+                
+            if instance['lifecycle'] == 'on-demand' and master is None:
                 master = instance
                 nodelist_str = (
-                    f"{instance['private_dns']} slots={instance['vcpus']}\n" 
+                    f"{instance['private_dns']} slots={slots}\n" 
                     + nodelist_str
                 )
                 updated_instances = [instance] + updated_instances  # Master first
             else:
-                nodelist_str += f"{instance['private_dns']} slots={instance['vcpus']}\n"
+                nodelist_str += f"{instance['private_dns']} slots={slots}\n"
                 updated_instances.append(instance)
 
         self.active_instances = updated_instances
@@ -767,17 +867,27 @@ class CharmCloudManager:
         await self.run_command(command, master['public_dns'])
         return master
     
-    async def update_nodelist_file(self, interrupted_instances, new_instances, filename):
+    async def update_nodelist_file(self, interrupted_instances, new_instances, filename, gpu_enabled=False):
         # FIXME for now ignoring new_instances
         #new_active_instances = []
         nodelist_str = ""
         for instance in self.active_instances:
             if not instance['instance_id'] in interrupted_instances:
                 #new_active_instances.append(instance)
-                nodelist_str += f"{instance['private_dns']} slots={instance['vcpus']}\n"
+                # Use GPU count if gpu_enabled and instance has GPUs, otherwise use vCPUs
+                if gpu_enabled and instance.get('gpus', 0) > 0:
+                    slots = instance['gpus']
+                else:
+                    slots = instance['vcpus']
+                nodelist_str += f"{instance['private_dns']} slots={slots}\n"
 
         for instance in new_instances:
-            nodelist_str += f"{instance['private_dns']} slots={instance['vcpus']}\n"
+            # Use GPU count if gpu_enabled and instance has GPUs, otherwise use vCPUs  
+            if gpu_enabled and instance.get('gpus', 0) > 0:
+                slots = instance['gpus']
+            else:
+                slots = instance['vcpus']
+            nodelist_str += f"{instance['private_dns']} slots={slots}\n"
 
         #self.active_instances = new_active_instances
         master = self.active_instances[0]
@@ -952,7 +1062,8 @@ class CharmCloudManager:
                             'public_dns': instance.get('PublicDnsName', 'N/A'),
                             'private_ip': instance.get('PrivateIpAddress', 'N/A'),
                             'public_ip': instance.get('PublicIpAddress', 'N/A'),
-                            'vcpus': self.get_vcpus([instance['InstanceType']]).get(instance['InstanceType'], -1)
+                            'vcpus': self.get_vcpus([instance['InstanceType']]).get(instance['InstanceType'], -1),
+                            'gpus': self.get_gpus([instance['InstanceType']]).get(instance['InstanceType'], 0)
                         }
                         detailed_instances.append(instance_info)
                 waiter = ec2_client.get_waiter('instance_running')
@@ -960,7 +1071,7 @@ class CharmCloudManager:
                     waiter.wait(InstanceIds=new_instances)
                 except Exception as e:
                     print(f"Warning: Not all instances reached running state: {e}")
-                time.sleep(10)
+                time.sleep(30)
                 return detailed_instances
             else:
                 return []
@@ -968,22 +1079,37 @@ class CharmCloudManager:
             print(f"Error checking replacement instances: {e}")
             raise
     
-    def find_killed_pes(self, interrupted_instances):
+    def find_killed_pes(self, interrupted_instances, gpu_enabled=False):
         killed = []
         current_pes = 0
         for i, instance in enumerate(self.active_instances):
+            # Use GPU count if gpu_enabled and instance has GPUs, otherwise use vCPUs
+            if gpu_enabled and instance.get('gpus', 0) > 0:
+                instance_units = instance['gpus']
+            else:
+                instance_units = instance['vcpus']
+                
             if instance['instance_id'] in interrupted_instances:
-                for j in range(current_pes, current_pes + instance['vcpus']):
+                for j in range(current_pes, current_pes + instance_units):
                     killed.append(j)
-            current_pes += instance['vcpus']
+            current_pes += instance_units
         return killed
 
-    async def send_signal(self, master, interrupted_instances, new_instances):
+    async def send_signal(self, master, interrupted_instances, new_instances, gpu_enabled=False):
         client = "/home/ec2-user/charm/examples/charm++/shrink_expand/client"
-        killed_pes = self.find_killed_pes(interrupted_instances)
-        rescale_command = f"{client} {master['private_ip']} 1234 {sum([i['vcpus'] for i in self.active_instances])} " \
+        killed_pes = self.find_killed_pes(interrupted_instances, gpu_enabled=gpu_enabled)
+        
+        # Calculate total processing units for active instances
+        if gpu_enabled:
+            total_active_units = sum([i.get('gpus', 0) if i.get('gpus', 0) > 0 else i['vcpus'] for i in self.active_instances])
+            total_new_units = sum([i.get('gpus', 0) if i.get('gpus', 0) > 0 else i['vcpus'] for i in new_instances])
+        else:
+            total_active_units = sum([i['vcpus'] for i in self.active_instances])
+            total_new_units = sum([i['vcpus'] for i in new_instances])
+            
+        rescale_command = f"{client} {master['private_ip']} 1234 {total_active_units} " \
                           f"{len(killed_pes)} {' '.join(map(str, killed_pes))} " \
-                          f"{sum([i['vcpus'] for i in new_instances])}"
+                          f"{total_new_units}"
         await self.run_command(rescale_command, master['public_dns'])
 
         new_active_instances = []
@@ -1000,7 +1126,7 @@ class CharmCloudManager:
         #     print(f"Active instances: {len(self.active_instances)}")
         #     print(f"Total vCPUs: {sum([i['vcpus'] for i in self.active_instances])}")
     
-    async def monitor_instances(self, fleet_id, timeout=10, setup_command=None):
+    async def monitor_instances(self, fleet_id, timeout=10, setup_command=None, gpu_enabled=False):
         while True:
             instance_ids = [instance['instance_id'] for instance in self.active_instances]
             num_interruptions, self.interrupted_instances = await self.check_interruptions(
@@ -1020,10 +1146,10 @@ class CharmCloudManager:
                     await asyncio.gather(*setup_tasks)
 
                 master = await self.update_nodelist_file(
-                    self.interrupted_instances, new_instances, "/tmp/nodelist"
+                    self.interrupted_instances, new_instances, "/tmp/nodelist", gpu_enabled=gpu_enabled
                     )
                 print("Sending signal to master: ", master['private_ip'])
-                await self.send_signal(master, self.interrupted_instances, new_instances)
+                await self.send_signal(master, self.interrupted_instances, new_instances, gpu_enabled=gpu_enabled)
 
             await asyncio.sleep(timeout)
     
@@ -1040,7 +1166,8 @@ class CharmCloudManager:
             security_group_ids=None,
             subnet_ids=None,
             user_data=None,
-            output_file='output'
+            output_file='output',
+            gpu_enabled=False
     ):
         """
         Create a clustered EC2 fleet with a mix of on-demand and spot instances.
@@ -1050,13 +1177,14 @@ class CharmCloudManager:
             instance_types (list): List of instance types to consider
             cluster_name (str): Base name for the cluster resources
             commands (list): List of commands to run on the master node
-            total_target_capacity (int): Total number of instances to launch
+            total_target_capacity (int): Total target capacity (instances, vCPUs, or GPUs)
             on_demand_count (int): Number of on-demand instances (rest will be spot)
             key_name (str): SSH key pair name
             security_group_ids (list): List of security group IDs
             subnet_ids (list): List of subnet IDs
             user_data (str): User data script
             output_file (str): Path to the file where command output will be saved
+            gpu_enabled (bool): If True, use GPU count for target capacity and processing units
         """
         # Create a placement group
         placement_group_name = f"{cluster_name}-pg-cluster"
@@ -1098,17 +1226,22 @@ class CharmCloudManager:
             total_target_capacity=total_target_capacity,
             on_demand_count=on_demand_count,
             instance_types=instance_types,
-            spot_allocation_strategy='price-capacity-optimized',  # Best for price per vCPU
+            spot_allocation_strategy='price-capacity-optimized',  # Best for price per unit
             fleet_type='maintain',
-            subnet_ids=subnet_ids
+            subnet_ids=subnet_ids,
+            gpu_enabled=gpu_enabled
         )
 
         time.sleep(10)
 
-        master = await self.write_nodelist_file('/tmp/nodelist')
+        master = await self.write_nodelist_file('/tmp/nodelist', gpu_enabled=gpu_enabled)
 
         for i, command in enumerate(commands):
-            num_pes = sum([i['vcpus'] for i in self.active_instances])
+            # Calculate total processing units based on gpu_enabled flag
+            if gpu_enabled:
+                num_pes = sum([i.get('gpus', 0) if i.get('gpus', 0) > 0 else i['vcpus'] for i in self.active_instances])
+            else:
+                num_pes = sum([i['vcpus'] for i in self.active_instances])
             command = command % {'num_pes': num_pes}
 
             # Run setup_command on all active instances if provided
@@ -1126,7 +1259,8 @@ class CharmCloudManager:
             monitor_task = asyncio.create_task(
                 self.monitor_instances(
                     fleet_id,
-                    timeout=10  # Poll every 10 seconds
+                    timeout=10,  # Poll every 30 seconds
+                    gpu_enabled=gpu_enabled
                 )
             )
 
@@ -1155,7 +1289,8 @@ class CharmCloudManager:
             security_group_ids=None,
             subnet_ids=None,
             user_data=None,
-            output_file='output'
+            output_file='output',
+            gpu_enabled=False
     ):
         asyncio.run(self.async_run(
             ami_id=ami_id,
@@ -1169,7 +1304,8 @@ class CharmCloudManager:
             security_group_ids=security_group_ids,
             subnet_ids=subnet_ids,
             user_data=user_data,
-            output_file=output_file
+            output_file=output_file,
+            gpu_enabled=gpu_enabled
         ))
 
     def terminate_fleet(self, fleet_id, terminate_instances=True):
