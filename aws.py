@@ -56,7 +56,6 @@ class CharmCloudManager:
             self,
             template_name,
             ami_id,
-            instance_type,
             key_name=None,
             security_group_ids=None,
             placement_group=None,
@@ -64,7 +63,8 @@ class CharmCloudManager:
             iam_instance_profile=None,
             ebs_optimized=False,
             network_interfaces=None,
-            tags=None
+            tags=None,
+            replace_existing=True
     ):
         """
         Create a launch template with specified parameters including placement group.
@@ -72,7 +72,7 @@ class CharmCloudManager:
         Args:
             template_name (str): Name for the launch template
             ami_id (str): AMI ID to use
-            instance_type (str): Instance type
+            instance_types (list): List of instance types (used in fleet overrides, not template)
             key_name (str): SSH key pair name
             security_group_ids (list): List of security group IDs
             placement_group (str): Placement group name
@@ -81,6 +81,7 @@ class CharmCloudManager:
             ebs_optimized (bool): Whether to enable EBS optimization
             network_interfaces (list): Network interface specifications
             tags (list): List of tags for the instance
+            replace_existing (bool): Whether to replace existing template with same name (default: True)
             
         Returns:
             str: ID of the created launch template
@@ -90,10 +91,12 @@ class CharmCloudManager:
         # Prepare launch template data
         launch_template_data = {
             'ImageId': ami_id,
-            'InstanceType': instance_type,
             'EbsOptimized': ebs_optimized
         }
         
+        # For instance type overrides, we don't specify InstanceType in the launch template
+        # The instance types will be specified in the fleet overrides instead
+
         # Add placement group if specified
         if placement_group:
             launch_template_data['Placement'] = {
@@ -166,15 +169,78 @@ class CharmCloudManager:
             return template_id
         except ec2_client.exceptions.ClientError as e:
             if 'already in use' in str(e):
-                print(f"Launch template {template_name} already exists")
-                response = ec2_client.describe_launch_templates(
-                    LaunchTemplateNames=[template_name]
-                )
-                template_id = response['LaunchTemplates'][0]['LaunchTemplateId']
-                return template_id
+                if replace_existing:
+                    print(f"Launch template {template_name} already exists, deleting and recreating...")
+                    
+                    # Delete the existing template using our helper method
+                    self.delete_launch_template(template_name)
+                    
+                    # Wait a moment for deletion to complete
+                    time.sleep(2)
+                    
+                    # Create the new template
+                    response = ec2_client.create_launch_template(
+                        LaunchTemplateName=template_name,
+                        VersionDescription='Initial version',
+                        LaunchTemplateData=launch_template_data
+                    )
+                    
+                    template_id = response['LaunchTemplate']['LaunchTemplateId']
+                    print(f"Created new launch template: {template_name} (ID: {template_id})")
+                    return template_id
+                else:
+                    # Return existing template ID if not replacing
+                    print(f"Launch template {template_name} already exists, using existing template")
+                    response = ec2_client.describe_launch_templates(
+                        LaunchTemplateNames=[template_name]
+                    )
+                    template_id = response['LaunchTemplates'][0]['LaunchTemplateId']
+                    return template_id
             else:
                 print(f"Error creating launch template: {e}")
                 raise
+
+    def delete_launch_template(self, template_name):
+        """
+        Delete a launch template by name.
+        
+        Args:
+            template_name (str): Name of the launch template to delete
+            
+        Returns:
+            bool: True if deleted successfully, False if template doesn't exist
+        """
+        ec2_client = boto3.client('ec2', region_name=self.region_name)
+        
+        try:
+            # First, check if the template exists
+            response = ec2_client.describe_launch_templates(
+                LaunchTemplateNames=[template_name]
+            )
+            
+            if not response['LaunchTemplates']:
+                print(f"Launch template {template_name} does not exist")
+                return False
+                
+            template_id = response['LaunchTemplates'][0]['LaunchTemplateId']
+            
+            # Delete the template
+            ec2_client.delete_launch_template(
+                LaunchTemplateId=template_id
+            )
+            print(f"Successfully deleted launch template: {template_name} (ID: {template_id})")
+            return True
+            
+        except ec2_client.exceptions.ClientError as e:
+            if 'does not exist' in str(e).lower():
+                print(f"Launch template {template_name} does not exist")
+                return False
+            else:
+                print(f"Error deleting launch template {template_name}: {e}")
+                raise
+        except Exception as e:
+            print(f"Unexpected error deleting launch template {template_name}: {e}")
+            raise
 
     def launch(
             self,
@@ -182,10 +248,11 @@ class CharmCloudManager:
             total_target_capacity,
             on_demand_count=1,  # Number of on-demand instances
             instance_types=None,
-            spot_allocation_strategy='price-capacity-optimized',
+            spot_allocation_strategy='capacity-optimized',
             fleet_type='instant',
             subnet_ids=None,
-            gpu_enabled=False
+            gpu_enabled=False,
+            fleet_id=None
     ):
         """
         Launch an EC2 Fleet with a mix of on-demand and spot instances.
@@ -249,62 +316,51 @@ class CharmCloudManager:
         # Calculate spot count
         spot_count = max(0, actual_target_capacity - on_demand_count)
         
-        # Create overrides for each instance type if specified
-        launch_template_configs = []
+        # Create launch template configuration
+        # Create launch template configuration with instance type overrides
+        launch_template_config = {
+            'LaunchTemplateSpecification': {
+                'LaunchTemplateId': launch_template_id,
+                'Version': '$Latest'
+            }
+        }
         
-        if instance_types:
-            # When using vCPU capacity, we need to use InstanceRequirements
-            # Find the max vCPUs from your instance types to set proper limits
-            max_vcpus = 128  # c5.metal and c5d.metal have 96 vCPUs, c5.24xlarge has 96
-            
-            launch_template_config = {
-                'LaunchTemplateSpecification': {
-                    'LaunchTemplateId': launch_template_id,
-                    'Version': '$Latest'
-                },
-                'Overrides': [{
-                    "SubnetId": subnet_ids[0] if subnet_ids else None,
-                    "InstanceRequirements": {  # REQUIRED when using vCPU capacity
-                        "VCpuCount": { "Min": 2, "Max": max_vcpus },
-                        "MemoryMiB": { "Min": 2048 },
-                        "AllowedInstanceTypes": instance_types
-                    }
-                }]
-            }
-        else:
-            # No instance type overrides - use broader requirements
-            launch_template_config = {
-                'LaunchTemplateSpecification': {
-                    'LaunchTemplateId': launch_template_id,
-                    'Version': '$Latest'
-                },
-                #"Overrides": [{
-                #    "InstanceRequirements": {  # REQUIRED when using vCPU capacity
-                #        "VCpuCount": { "Min": 2, "Max": 128 },
-                #        "MemoryMiB": { "Min": 2048 },
-                #    }
-                #}]
-            }
-            
-            # Add subnet overrides if multiple subnets specified
-            if subnet_ids and len(subnet_ids) > 1:
+        # Create overrides for instance types and subnets
+        overrides = []
+        
+        if instance_types and subnet_ids:
+            # Create override for each combination of instance type and subnet
+            for i, instance_type in enumerate(instance_types):
                 for subnet_id in subnet_ids:
-                    additional_override = {
+                    overrides.append({
+                        "InstanceType": instance_type,
                         "SubnetId": subnet_id,
-                        "InstanceRequirements": {
-                            "VCpuCount": { "Min": 2, "Max": 128 },
-                            "MemoryMiB": { "Min": 2048 },
-                        }
-                    }
-                    launch_template_config['Overrides'].append(additional_override)
+                        "Priority": 10 * (len(instance_types) - i)
+                    })
+        elif instance_types:
+            # Only instance types specified, no subnet constraints
+            for i, instance_type in enumerate(instance_types):
+                overrides.append({
+                    "InstanceType": instance_type,
+                    "Priority": len(instance_types) - i # Higher priority for earlier types
+                })
+        elif subnet_ids:
+            # Only subnets specified, no instance type constraints  
+            for subnet_id in subnet_ids:
+                overrides.append({
+                    "SubnetId": subnet_id
+                })
         
-        launch_template_configs.append(launch_template_config)
+        if overrides:
+            launch_template_config['Overrides'] = overrides
+        
+        launch_template_configs = [launch_template_config]
         
         # Prepare fleet specifications
         fleet_specs = {
             'LaunchTemplateConfigs': launch_template_configs,
             'TargetCapacitySpecification': {
-                'TargetCapacityUnitType': target_capacity_unit_type,
+                #'TargetCapacityUnitType': target_capacity_unit_type,
                 'TotalTargetCapacity': actual_target_capacity,
                 'OnDemandTargetCapacity': on_demand_count,
                 'SpotTargetCapacity': spot_count,
@@ -324,7 +380,7 @@ class CharmCloudManager:
         # Add on-demand options
         if on_demand_count > 0:
             fleet_specs['OnDemandOptions'] = {
-                'AllocationStrategy': 'lowest-price',  # Prioritizes instance types in order specified
+                'AllocationStrategy': 'prioritized',  # Prioritizes instance types in order specified
                 'SingleInstanceType': False,  # Allow multiple instance types
                 'MinTargetCapacity': max(1, on_demand_count)  # Ensure minimum on-demand capacity
             }
@@ -335,12 +391,17 @@ class CharmCloudManager:
                 fleet_specs["ReplaceUnhealthyInstances"] = False
                 fleet_specs["ExcessCapacityTerminationPolicy"] = 'no-termination'
             print(fleet_specs)
-            fleet_response = ec2_client.create_fleet(**fleet_specs)
-            fleet_id = fleet_response['FleetId']
-            print(
-                f"Successfully created EC2 Fleet {fleet_id} with "
-                f"{on_demand_count} on-demand and {spot_count} spot instances"
-            )
+            if fleet_id is None:
+                fleet_response = ec2_client.create_fleet(**fleet_specs)
+                fleet_id = fleet_response['FleetId']
+                print(
+                    f"Successfully created EC2 Fleet {fleet_id} with "
+                    f"{on_demand_count} on-demand and {spot_count} spot instances"
+                )
+                time.sleep(120)
+            else:
+                print(f"Using existing fleet ID: {fleet_id}")
+                fleet_response = {'FleetId': fleet_id}
 
             print(fleet_response)
             
@@ -385,7 +446,6 @@ class CharmCloudManager:
                 print(instances_info['all_instances'])
             # For non-instant fleets, use describe_fleet_instances
             else:
-                time.sleep(60)
                 fleet_instances = ec2_client.describe_fleet_instances(
                     FleetId=fleet_id
                 )
@@ -498,13 +558,6 @@ class CharmCloudManager:
                 instance['vcpus'] = vcpus_map.get(instance['instance_type'], -1)
                 instance['gpus'] = gpus_map.get(instance['instance_type'], 0)
 
-            # Calculate and print total cost per hour
-            # total_cost_per_hour = self.calculate_fleet_cost(instances_info['detailed_instances'])
-            # print(f"\n💰 Fleet Cost Summary:")
-            # print(f"Total cost per hour: ${total_cost_per_hour:.4f}")
-            # print(f"Estimated cost per day: ${total_cost_per_hour * 24:.2f}")
-            # print(f"Estimated cost per month (30 days): ${total_cost_per_hour * 24 * 30:.2f}")
-
             self.active_instances = instances_info['detailed_instances']  # Save active instances
 
             # Validate that we have the required on-demand instances
@@ -524,15 +577,40 @@ class CharmCloudManager:
             print(f"Error creating EC2 Fleet: {e}")
             raise
     
+    def build_instance_requirements(self, instance_types=None, max_vcpus=128):
+        """
+        Build instance requirements dictionary for launch template.
+        
+        Args:
+            instance_types (list, optional): List of allowed instance types
+            max_vcpus (int): Maximum number of vCPUs allowed (default: 128)
+            
+        Returns:
+            dict: Instance requirements specification, or None if no requirements needed
+        """
+        if not instance_types:
+            return None
+            
+        requirements = {
+            "VCpuCount": {"Min": 2, "Max": max_vcpus},
+            "MemoryMiB": {"Min": 2048}
+        }
+        
+        if instance_types:
+            requirements["AllowedInstanceTypes"] = instance_types
+            
+        return requirements
+    
     def get_vcpus(self, instance_types):
         """
         Get the number of vCPUs for the specified instance types.
+        If hyperthreading is enabled, returns half the vCPU count (physical cores).
         
         Args:
             instance_types (list): List of EC2 instance types
             
         Returns:
-            dict: Mapping of instance type to vCPU count
+            dict: Mapping of instance type to vCPU count (physical cores if hyperthreading enabled)
         """
         ec2 = boto3.client('ec2', region_name=self.region_name)
 
@@ -548,8 +626,17 @@ class CharmCloudManager:
         for page in paginator.paginate(**params):
             for instance_type in page['InstanceTypes']:
                 type_name = instance_type['InstanceType']
-                vcpu_count = instance_type['VCpuInfo']['DefaultVCpus']
-                instance_vcpus[type_name] = vcpu_count
+                vcpu_info = instance_type['VCpuInfo']
+                vcpu_count = vcpu_info['DefaultVCpus']
+                
+                # Get threads per core and divide to get physical cores
+                threads_per_core = vcpu_info.get('DefaultThreadsPerCore', 1)
+                physical_cores = vcpu_count // threads_per_core
+                
+                instance_vcpus[type_name] = physical_cores
+                
+                if threads_per_core > 1:
+                    print(f"Instance {type_name}: Using {physical_cores} physical cores ({vcpu_count} vCPUs / {threads_per_core} threads per core)")
         
         return instance_vcpus
     
@@ -1167,7 +1254,11 @@ class CharmCloudManager:
             subnet_ids=None,
             user_data=None,
             output_file='output',
-            gpu_enabled=False
+            gpu_enabled=False,
+            efs_filesystem_id=None,
+            efs_mount_point='/mnt/efs',
+            fleet_id=None,
+            terminate=True
     ):
         """
         Create a clustered EC2 fleet with a mix of on-demand and spot instances.
@@ -1185,10 +1276,126 @@ class CharmCloudManager:
             user_data (str): User data script
             output_file (str): Path to the file where command output will be saved
             gpu_enabled (bool): If True, use GPU count for target capacity and processing units
+            efs_filesystem_id (str): EFS filesystem ID to mount (optional)
+            efs_mount_point (str): Mount point for the EFS filesystem (default: /mnt/efs)
         """
         # Create a placement group
         placement_group_name = f"{cluster_name}-pg-cluster"
         self.create_placement_group(placement_group_name, strategy='cluster')
+        
+        # Configure EFS access policy if filesystem ID is provided
+        if efs_filesystem_id:
+            print(f"Configuring EFS access policy for filesystem {efs_filesystem_id}")
+            self.configure_efs_access_policy(efs_filesystem_id)
+            
+            # Check security group configuration for EFS access
+            if security_group_ids:
+                self.check_efs_security_group_rules(security_group_ids, efs_filesystem_id)
+        
+        # Prepare EFS mounting user data if filesystem ID is provided
+        efs_user_data = ""
+        if efs_filesystem_id:
+            print(f"Configuring EFS filesystem {efs_filesystem_id} to mount at {efs_mount_point}")
+            efs_user_data = f"""
+# EFS Setup - Log everything for debugging
+exec > >(tee -a /var/log/efs-setup.log)
+exec 2>&1
+echo "Starting EFS setup at $(date)"
+
+# Detect OS and use appropriate package manager
+if [ -f /etc/os-release ]; then
+    . /etc/os-release
+    echo "Detected OS: $NAME $VERSION_ID"
+fi
+
+# Install EFS utilities based on OS (skip system update for speed)
+echo "Installing amazon-efs-utils..."
+if command -v dnf &> /dev/null; then
+    # Amazon Linux 2023 uses dnf
+    echo "Using dnf package manager..."
+    dnf install -y amazon-efs-utils
+    INSTALL_STATUS=$?
+elif command -v yum &> /dev/null; then
+    # Amazon Linux 2 uses yum
+    echo "Using yum package manager..."
+    yum install -y amazon-efs-utils
+    INSTALL_STATUS=$?
+else
+    echo "ERROR: Neither dnf nor yum found"
+    exit 1
+fi
+
+if [ $INSTALL_STATUS -ne 0 ]; then
+    echo "ERROR: Failed to install amazon-efs-utils (exit code $INSTALL_STATUS)"
+    exit 1
+fi
+
+echo "amazon-efs-utils installed successfully"
+
+# Create mount point
+echo "Creating mount point {efs_mount_point}..."
+mkdir -p {efs_mount_point}
+
+# Mount the filesystem (using TLS but not IAM since no instance profile is configured)
+echo "Mounting EFS filesystem {efs_filesystem_id}..."
+mount -t efs -o tls {efs_filesystem_id}:/ {efs_mount_point}
+MOUNT_STATUS=$?
+if [ $MOUNT_STATUS -ne 0 ]; then
+    echo "ERROR: Failed to mount EFS (exit code $MOUNT_STATUS)"
+    echo "Checking if stunnel is running..."
+    ps aux | grep stunnel
+    echo "Checking mount.efs logs..."
+    tail -20 /var/log/amazon/efs/mount.log 2>/dev/null || echo "No mount logs found"
+    exit 1
+fi
+
+# Wait for mount to be fully ready
+sleep 5
+
+# Verify mount is actually there
+if ! mountpoint -q {efs_mount_point}; then
+    echo "ERROR: {efs_mount_point} is not a mount point after mounting"
+    df -h
+    mount | grep efs
+    exit 1
+fi
+
+echo "Mount verified successfully"
+
+# Set ownership and permissions to allow write access
+echo "Setting permissions..."
+# Make root directory fully accessible
+chmod 777 {efs_mount_point}
+chown ec2-user:ec2-user {efs_mount_point}
+
+# Test write access
+echo "Testing write access..."
+sudo -u ec2-user touch {efs_mount_point}/test_write 2>&1 && {{
+    echo "Write test successful"
+    rm -f {efs_mount_point}/test_write
+}} || {{
+    echo "ERROR: Write test failed"
+    ls -ld {efs_mount_point}
+    exit 1
+}}
+
+# Add to fstab for persistence after reboot
+echo "{efs_filesystem_id}.efs.{self.region_name}.amazonaws.com:/ {efs_mount_point} efs defaults,_netdev,fsc,tls 0 0" >> /etc/fstab
+
+# Verify mount and permissions
+echo "Verifying EFS mount and permissions..."
+df -h {efs_mount_point}
+ls -ld {efs_mount_point}
+mount | grep {efs_mount_point}
+echo "EFS setup complete at $(date)"
+"""
+        
+        # Combine existing user_data with EFS mounting commands
+        combined_user_data = f"""#!/bin/bash
+{efs_user_data}
+
+{user_data if user_data else "# No additional user data"}
+"""
         
         # Create a launch template with the placement group
         efa_network_interface = {
@@ -1198,15 +1405,22 @@ class CharmCloudManager:
             'Groups': security_group_ids,  # Use your security groups
             # Optionally, set 'AssociatePublicIpAddress': True
         }
+        
+        # Build instance requirements if instance types are specified
+        #instance_requirements = self.build_instance_requirements(
+        #    instance_types=instance_types
+        #)
+        
         template_name = f"{cluster_name}-template-cluster"
         template_id = self.create_launch_template(
             template_name=template_name,
             ami_id=ami_id,
-            instance_type=instance_types[0],  # Use first instance type as default
             key_name=key_name,
             security_group_ids=security_group_ids,
             placement_group=placement_group_name,
-            user_data=user_data,
+            user_data=combined_user_data,
+            #instance_requirements=instance_requirements,
+            replace_existing=True,  # Always replace existing templates for fresh configuration
             tags=[
                 {
                     'Key': 'Name',
@@ -1226,10 +1440,11 @@ class CharmCloudManager:
             total_target_capacity=total_target_capacity,
             on_demand_count=on_demand_count,
             instance_types=instance_types,
-            spot_allocation_strategy='price-capacity-optimized',  # Best for price per unit
+            spot_allocation_strategy='diversified',  # Best for price per unit
             fleet_type='maintain',
             subnet_ids=subnet_ids,
-            gpu_enabled=gpu_enabled
+            gpu_enabled=gpu_enabled,
+            fleet_id=fleet_id
         )
 
         time.sleep(10)
@@ -1259,7 +1474,7 @@ class CharmCloudManager:
             monitor_task = asyncio.create_task(
                 self.monitor_instances(
                     fleet_id,
-                    timeout=10,  # Poll every 30 seconds
+                    timeout=30,  # Poll every 30 seconds
                     gpu_enabled=gpu_enabled
                 )
             )
@@ -1274,7 +1489,8 @@ class CharmCloudManager:
         except asyncio.CancelledError:
             print("Task was cancelled successfully")
         
-        self.terminate_fleet(fleet_id, terminate_instances=True)
+        if terminate:
+            self.terminate_fleet(fleet_id, terminate_instances=True)
 
     def run(
             self,
@@ -1290,7 +1506,11 @@ class CharmCloudManager:
             subnet_ids=None,
             user_data=None,
             output_file='output',
-            gpu_enabled=False
+            gpu_enabled=False,
+            efs_filesystem_id=None,
+            efs_mount_point='/mnt/efs',
+            fleet_id=None,
+            terminate=True
     ):
         asyncio.run(self.async_run(
             ami_id=ami_id,
@@ -1305,7 +1525,11 @@ class CharmCloudManager:
             subnet_ids=subnet_ids,
             user_data=user_data,
             output_file=output_file,
-            gpu_enabled=gpu_enabled
+            gpu_enabled=gpu_enabled,
+            efs_filesystem_id=efs_filesystem_id,
+            efs_mount_point=efs_mount_point,
+            fleet_id=fleet_id,
+            terminate=terminate
         ))
 
     def terminate_fleet(self, fleet_id, terminate_instances=True):
@@ -1362,3 +1586,146 @@ class CharmCloudManager:
         except Exception as e:
             print(f"Error terminating EC2 Fleet {fleet_id}: {e}")
             raise
+
+    def check_efs_security_group_rules(self, security_group_ids, efs_filesystem_id):
+        """
+        Check if the security groups allow EFS access (port 2049).
+        
+        Args:
+            security_group_ids (list): List of security group IDs used by EC2 instances
+            efs_filesystem_id (str): EFS filesystem ID
+            
+        Returns:
+            bool: True if EFS access is properly configured, False otherwise
+        """
+        ec2_client = boto3.client('ec2', region_name=self.region_name)
+        efs_client = boto3.client('efs', region_name=self.region_name)
+        
+        try:
+            # Get EFS mount targets to find the security groups
+            mount_targets = efs_client.describe_mount_targets(FileSystemId=efs_filesystem_id)
+            efs_security_groups = set()
+            
+            for mt in mount_targets['MountTargets']:
+                mt_details = efs_client.describe_mount_target_security_groups(MountTargetId=mt['MountTargetId'])
+                efs_security_groups.update(mt_details['SecurityGroups'])
+            
+            # Check if any of the EC2 security groups can access EFS security groups on port 2049
+            sg_response = ec2_client.describe_security_groups(GroupIds=security_group_ids)
+            
+            has_efs_access = False
+            for sg in sg_response['SecurityGroups']:
+                for rule in sg.get('IpPermissions', []):
+                    # Check if rule allows port 2049 (NFS)
+                    if (rule.get('FromPort') == 2049 and rule.get('ToPort') == 2049) or \
+                       (rule.get('FromPort', 0) <= 2049 <= rule.get('ToPort', 65535)):
+                        has_efs_access = True
+                        break
+                if has_efs_access:
+                    break
+            
+            if not has_efs_access:
+                print("WARNING: Security groups may not allow EFS access on port 2049 (NFS)")
+                print("Make sure your security groups allow inbound/outbound traffic on port 2049")
+                print(f"EFS security groups: {list(efs_security_groups)}")
+                print(f"EC2 security groups: {security_group_ids}")
+            else:
+                print("✓ Security groups appear to allow EFS access")
+            
+            return has_efs_access
+            
+        except Exception as e:
+            print(f"Warning: Could not verify EFS security group configuration: {e}")
+            return False
+
+    def configure_efs_access_policy(self, filesystem_id, vpc_id=None):
+        """
+        Configure EFS access policy to allow EC2 instances to write to the filesystem.
+        
+        Args:
+            filesystem_id (str): The EFS filesystem ID
+            vpc_id (str, optional): VPC ID to restrict access to
+            
+        Returns:
+            dict: Response from put_file_system_policy API call
+        """
+        efs_client = boto3.client('efs', region_name=self.region_name)
+        
+        # Create a policy that allows full access from EC2 instances
+        policy_document = {
+            "Version": "2012-10-17",
+            "Statement": [
+                {
+                    "Sid": "AllowEC2Access",
+                    "Effect": "Allow",
+                    "Principal": {
+                        "AWS": "*"
+                    },
+                    "Action": [
+                        "elasticfilesystem:ClientMount",
+                        "elasticfilesystem:ClientWrite",
+                        "elasticfilesystem:ClientRootAccess"
+                    ],
+                    "Resource": f"arn:aws:elasticfilesystem:{self.region_name}:*:file-system/{filesystem_id}",
+                    "Condition": {
+                        "Bool": {
+                            "aws:SecureTransport": "false"
+                        }
+                    }
+                }
+            ]
+        }
+        
+        # Add VPC restriction if specified
+        if vpc_id:
+            policy_document["Statement"][0]["Condition"]["StringEquals"] = {
+                "elasticfilesystem:AccessPointArn": f"arn:aws:elasticfilesystem:{self.region_name}:*:access-point/*"
+            }
+        
+        try:
+            response = efs_client.put_file_system_policy(
+                FileSystemId=filesystem_id,
+                Policy=json.dumps(policy_document)
+            )
+            print(f"Successfully configured EFS access policy for {filesystem_id}")
+            return response
+        except Exception as e:
+            print(f"Warning: Could not set EFS access policy: {e}")
+            print("You may need to manually configure EFS access policies in the AWS console")
+            return None
+
+
+# Example usage with EFS filesystem
+if __name__ == "__main__":
+    # Example of how to use the CharmCloudManager with EFS
+    pass
+    
+    # Uncomment and modify the following example to use with your specific configuration:
+    """
+    manager = CharmCloudManager(
+        key_path='/path/to/your/key.pem',
+        region_name='us-east-2'
+    )
+    
+    # Note: Make sure your security groups allow NFS traffic (port 2049) for EFS access
+    # Your security group should have rules like:
+    # - Inbound: NFS (2049) from the same security group or VPC CIDR
+    # - Outbound: NFS (2049) to the same security group or VPC CIDR
+    
+    manager.run(
+        ami_id='ami-0c7217cdde317cfec',  # Your AMI ID
+        instance_types=['c5.large', 'c5.xlarge'],
+        cluster_name='my-charm-cluster',
+        commands=[
+            'cd /mnt/efs && charmrun +p%(num_pes)s ./myprogram',  # Use EFS mount point
+        ],
+        total_target_capacity=4,
+        on_demand_count=1,
+        key_name='your-key-name',
+        security_group_ids=['sg-xxxxxxxxx'],  # Must allow NFS (port 2049)
+        subnet_ids=['subnet-xxxxxxxxx'],
+        efs_filesystem_id='fs-02b9e7024fb173fa7',  # Your EFS filesystem ID
+        efs_mount_point='/mnt/efs',  # Mount point for shared storage
+        gpu_enabled=False
+    )
+    """
