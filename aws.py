@@ -1,5 +1,6 @@
 import boto3
 import base64
+import os
 import time
 import paramiko
 import sys
@@ -398,7 +399,7 @@ class CharmCloudManager:
                     f"Successfully created EC2 Fleet {fleet_id} with "
                     f"{on_demand_count} on-demand and {spot_count} spot instances"
                 )
-                time.sleep(120)
+                time.sleep(30)
             else:
                 print(f"Using existing fleet ID: {fleet_id}")
                 fleet_response = {'FleetId': fleet_id}
@@ -948,6 +949,16 @@ class CharmCloudManager:
         self.active_instances = updated_instances
         print("Writing nodelist file: ", nodelist_str)
 
+        if master is not None:
+            print(
+                f"=== ON-DEMAND MASTER ===\n"
+                f"  instance_id: {master['instance_id']}\n"
+                f"  instance_type: {master['instance_type']}\n"
+                f"  public_dns:  {master['public_dns']}\n"
+                f"  private_ip:  {master['private_ip']}\n"
+                f"========================"
+            )
+
         escaped_content = nodelist_str.replace("'", "'\\''")
         command = f"echo '{escaped_content}' > {filename}"
 
@@ -1166,6 +1177,64 @@ class CharmCloudManager:
             print(f"Error checking replacement instances: {e}")
             raise
     
+    def parse_charmrun_command(self, command):
+        """
+        Parse a charmrun_elastic command and extract the app binary, app args, and CCS port.
+        Strips charmrun-specific flags (+p, ++nodelist, ++server, ++server-port) so the
+        remaining app args can be reused when spawning newcomer processes.
+
+        Returns a dict with keys: app_binary, app_args (list), ccs_port (int or None).
+        """
+        tokens = command.split()
+        if not tokens:
+            raise ValueError("Empty command")
+
+        # Skip the first token (the charmrun_elastic binary)
+        i = 1
+        ccs_port = None
+        app_binary = None
+        app_args = []
+
+        while i < len(tokens):
+            tok = tokens[i]
+
+            # +p<N> (combined) or +p N (separate)
+            if tok.startswith('+p'):
+                if tok == '+p' and i + 1 < len(tokens):
+                    i += 2
+                else:
+                    i += 1
+                continue
+
+            if tok == '++server-port' and i + 1 < len(tokens):
+                try:
+                    ccs_port = int(tokens[i + 1])
+                except ValueError:
+                    pass
+                i += 2
+                continue
+
+            if tok == '++nodelist' and i + 1 < len(tokens):
+                i += 2
+                continue
+
+            if tok == '++server':
+                i += 1
+                continue
+
+            # First non-charmrun token is the app binary; everything after is app args
+            if app_binary is None:
+                app_binary = tok
+            else:
+                app_args.append(tok)
+            i += 1
+
+        return {
+            'app_binary': app_binary,
+            'app_args': app_args,
+            'ccs_port': ccs_port,
+        }
+
     def find_killed_pes(self, interrupted_instances, gpu_enabled=False):
         killed = []
         current_pes = 0
@@ -1175,32 +1244,87 @@ class CharmCloudManager:
                 instance_units = instance['gpus']
             else:
                 instance_units = instance['vcpus']
-                
+
             if instance['instance_id'] in interrupted_instances:
-                for j in range(current_pes, current_pes + instance_units):
-                    killed.append(j)
+                if i == 0:
+                    # Master owns PE 0 which drives the COMMIT — refusing to kill
+                    print(f"WARNING: Master instance {instance['instance_id']} marked as "
+                          f"interrupted but owns PE 0; skipping kill.")
+                else:
+                    for j in range(current_pes, current_pes + instance_units):
+                        killed.append(j)
             current_pes += instance_units
         return killed
 
-    async def send_signal(self, master, interrupted_instances, new_instances, gpu_enabled=False):
+    async def send_signal(self, master, interrupted_instances, new_instances, app_info,
+                          gpu_enabled=False):
         client = "/home/ec2-user/charm/examples/charm++/shrink_expand/client"
+
+        # Never send a kill request for the master (owns PE 0)
+        master_id = self.active_instances[0]['instance_id']
+        if master_id in interrupted_instances:
+            interrupted_instances = [iid for iid in interrupted_instances if iid != master_id]
+
         killed_pes = self.find_killed_pes(interrupted_instances, gpu_enabled=gpu_enabled)
-        
-        # Calculate total processing units for active instances
+
+        # Total processing units before any rescale (what client expects as <old_npes>)
         if gpu_enabled:
-            total_active_units = sum([i.get('gpus', 0) if i.get('gpus', 0) > 0 else i['vcpus'] for i in self.active_instances])
-            total_new_units = sum([i.get('gpus', 0) if i.get('gpus', 0) > 0 else i['vcpus'] for i in new_instances])
+            total_active_units = sum(
+                [i.get('gpus', 0) if i.get('gpus', 0) > 0 else i['vcpus']
+                 for i in self.active_instances])
+            total_new_units = sum(
+                [i.get('gpus', 0) if i.get('gpus', 0) > 0 else i['vcpus']
+                 for i in new_instances])
         else:
             total_active_units = sum([i['vcpus'] for i in self.active_instances])
             total_new_units = sum([i['vcpus'] for i in new_instances])
-            
-        rescale_command = f"{client} {master['private_ip']} 1234 {total_active_units} " \
-                          f"{len(killed_pes)} {' '.join(map(str, killed_pes))} " \
-                          f"{total_new_units}"
+
+        ccs_port = app_info['ccs_port']
+
+        # Expansion: spawn one newcomer process per new PE before issuing the client request.
+        # Coordinator listens for newcomer registration on (40000 + ccs_port).
+        if new_instances:
+            newcomer_port = 40000 + ccs_port
+            coordinator_addr = f"{master['private_ip']}:{newcomer_port}"
+            app_binary = app_info['app_binary']
+            app_args_str = ' '.join(app_info['app_args'])
+            workdir = os.path.dirname(app_binary) or '.'
+
+            newcomer_tasks = []
+            for instance in new_instances:
+                if gpu_enabled and instance.get('gpus', 0) > 0:
+                    num_new_pes = instance['gpus']
+                else:
+                    num_new_pes = instance['vcpus']
+
+                for _ in range(num_new_pes):
+                    newcomer_cmd = (
+                        f"cd {workdir} && "
+                        f"{app_binary} +newcomer +coordinator {coordinator_addr} "
+                        f"+restart /dev/shm {app_args_str}"
+                    )
+                    # Fire and forget: newcomers live for the duration of the app
+                    newcomer_tasks.append(
+                        asyncio.create_task(
+                            self.run_command(newcomer_cmd, instance['public_dns'])
+                        )
+                    )
+
+            print(f"Spawned {len(newcomer_tasks)} newcomer processes "
+                  f"({len(new_instances)} new instance(s)); waiting for registration...")
+            # TODO: replace fixed sleep with a real readiness check (e.g. poll TCP
+            # established connections on coordinator port, or wait on a stdout pattern)
+            await asyncio.sleep(5)
+
+        rescale_command = (
+            f"{client} {master['private_ip']} {ccs_port} {total_active_units} "
+            f"{len(killed_pes)} {' '.join(map(str, killed_pes))} "
+            f"{total_new_units}"
+        )
         await self.run_command(rescale_command, master['public_dns'])
 
         new_active_instances = []
-        for i, instance in enumerate(self.active_instances):
+        for instance in self.active_instances:
             if instance['instance_id'] not in interrupted_instances:
                 new_active_instances.append(instance)
         self.active_instances = new_active_instances + new_instances
@@ -1213,7 +1337,8 @@ class CharmCloudManager:
         #     print(f"Active instances: {len(self.active_instances)}")
         #     print(f"Total vCPUs: {sum([i['vcpus'] for i in self.active_instances])}")
     
-    async def monitor_instances(self, fleet_id, timeout=10, setup_command=None, gpu_enabled=False):
+    async def monitor_instances(self, fleet_id, app_info, timeout=10, setup_command=None,
+                                 gpu_enabled=False):
         while True:
             instance_ids = [instance['instance_id'] for instance in self.active_instances]
             num_interruptions, self.interrupted_instances = await self.check_interruptions(
@@ -1232,11 +1357,10 @@ class CharmCloudManager:
                         )
                     await asyncio.gather(*setup_tasks)
 
-                master = await self.update_nodelist_file(
-                    self.interrupted_instances, new_instances, "/tmp/nodelist", gpu_enabled=gpu_enabled
-                    )
+                master = self.active_instances[0]
                 print("Sending signal to master: ", master['private_ip'])
-                await self.send_signal(master, self.interrupted_instances, new_instances, gpu_enabled=gpu_enabled)
+                await self.send_signal(master, self.interrupted_instances, new_instances,
+                                       app_info=app_info, gpu_enabled=gpu_enabled)
 
             await asyncio.sleep(timeout)
     
@@ -1459,6 +1583,16 @@ echo "EFS setup complete at $(date)"
                 num_pes = sum([i['vcpus'] for i in self.active_instances])
             command = command % {'num_pes': num_pes}
 
+            # Parse app binary, args, and CCS port — needed later for spawning newcomers
+            app_info = self.parse_charmrun_command(command)
+            if app_info['ccs_port'] is None:
+                raise ValueError(
+                    f"Could not find ++server-port in command (needed for newcomer "
+                    f"coordinator address): {command}"
+                )
+            if app_info['app_binary'] is None:
+                raise ValueError(f"Could not find app binary in command: {command}")
+
             # Run setup_command on all active instances if provided
             if setup_command:
                 setup_tasks = []
@@ -1468,19 +1602,48 @@ echo "EFS setup complete at $(date)"
                     )
                 await asyncio.gather(*setup_tasks)
 
+            # CHARM_COORDINATOR env var lets charmrun_elastic launch the coordinator binary.
+            # CHARM_LAUNCHER=prterun tells charmrun_elastic to use PRRTE's prterun.
+            # PRTE_MCA_* vars: tolerate ranks exiting without MPI_Finalize, ignore
+            # non-zero exit codes (Charm uses 100 for rescale-restart), and disable the
+            # prted heartbeat so PRRTE doesn't tear the job down when vacated ranks go away.
+            # TODO: export CHARM_BUILD from setup_aws.sh and switch this to $CHARM_BUILD/bin/charm_coordinator
+            launch_cmd = (
+                f"CHARM_COORDINATOR=/home/ec2-user/charm/ucx-linux-arm8-openpmix/bin/charm_coordinator "
+                f"CHARM_LAUNCHER=ssh "
+                f"{command}"
+            )
+
             # run the charmrun command on master node
-            run_task = asyncio.create_task(self.run_command(command, master['public_dns'], 
+            run_task = asyncio.create_task(self.run_command(launch_cmd, master['public_dns'],
                                                             output_file=f"{output_file}_{i}"))
             monitor_task = asyncio.create_task(
                 self.monitor_instances(
                     fleet_id,
+                    app_info=app_info,
+                    setup_command=setup_command,
                     timeout=30,  # Poll every 30 seconds
                     gpu_enabled=gpu_enabled
+                )
+            )
+            # Stream the coordinator log from the master back to a local file.
+            # -F follows by name and retries until the file is created.
+            coord_log_task = asyncio.create_task(
+                self.run_command(
+                    "tail -F /dev/shm/charm_coordinator.log",
+                    master['public_dns'],
+                    output_file=f"{output_file}_{i}_coordinator"
                 )
             )
 
             # Wait for the first task to complete
             await run_task
+
+            coord_log_task.cancel()
+            try:
+                await coord_log_task
+            except asyncio.CancelledError:
+                pass
 
         print(f"Cancelling pending task...")
         monitor_task.cancel()
