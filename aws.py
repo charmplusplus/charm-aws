@@ -502,6 +502,10 @@ class CharmCloudManager:
                     print(f"Warning: Not all instances reached running state: {e}")
             
             # Get detailed information about all instances
+            # Initialized outside the branch below: a fleet that fulfils no
+            # instances at all (capacity shortage) would otherwise raise
+            # UnboundLocalError here instead of reporting the shortage.
+            unique_instance_types = []
             if instances_info['all_instances']:
                 detailed_instances = ec2_client.describe_instances(
                     InstanceIds=instances_info['all_instances']
@@ -511,7 +515,6 @@ class CharmCloudManager:
                 
                 # Process and add detailed information
                 detailed_info = []
-                unique_instance_types = []
                 for reservation in detailed_instances['Reservations']:
                     for instance in reservation['Instances']:
                         # Determine if it's spot or on-demand
@@ -1258,7 +1261,10 @@ class CharmCloudManager:
 
     async def send_signal(self, master, interrupted_instances, new_instances, app_info,
                           gpu_enabled=False):
-        client = "/home/ec2-user/charm/examples/charm++/shrink_expand/client"
+        # Default targets the CPU (arm8) build tree; callers running a
+        # different build (e.g. the x86_64 GPU image) set mgr.client_path.
+        client = getattr(self, 'client_path',
+                         "/home/ec2-user/charm/ucx-linux-arm8-openpmix/examples/charm++/shrink_expand/client")
 
         # Never send a kill request for the master (owns PE 0)
         master_id = self.active_instances[0]['instance_id']
@@ -1298,11 +1304,18 @@ class CharmCloudManager:
                     num_new_pes = instance['vcpus']
 
                 for _ in range(num_new_pes):
+                    # Same env as the main ranks (e.g. UCX transport
+                    # overrides); output to a per-host file so a newcomer
+                    # that dies at startup leaves evidence (async capture
+                    # of a fire-and-forget task loses it otherwise).
+                    newcomer_env = getattr(self, 'newcomer_env', '')
                     newcomer_cmd = (
                         f"cd {workdir} && "
-                        f"{app_binary} +newcomer +coordinator {coordinator_addr} "
-                        f"+restart /dev/shm {app_args_str}"
-                    )
+                        f"{newcomer_env} {app_binary} +newcomer "
+                        f"+coordinator {coordinator_addr} "
+                        f"+restart /dev/shm {app_args_str} "
+                        f">> /tmp/charm_newcomer.log 2>&1"
+                    ).replace('  ', ' ')
                     # Fire and forget: newcomers live for the duration of the app
                     newcomer_tasks.append(
                         asyncio.create_task(
