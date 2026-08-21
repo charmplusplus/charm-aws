@@ -1,6 +1,8 @@
 import boto3
 import base64
 import os
+import re
+import shlex
 import time
 import paramiko
 import sys
@@ -24,6 +26,34 @@ class CharmCloudManager:
         self.region_name = region_name
         self.active_instances = []
         self.interrupted_instances = []
+
+        # Capacity rebalancing state (see monitor_instances).
+        # Job members with an EC2 rebalance recommendation: instance_id ->
+        # time.monotonic() at which it was first observed. Insertion order is
+        # arrival order, so the first entry is the oldest recommendation.
+        self.rebalance_instances = {}
+        # Replacement instances that are running, set up, and whose newcomer
+        # processes have been spawned: ready to be admitted to the job.
+        self.replacement_instances = []
+        # Instances removed from the job. An instance vacated because of a
+        # rebalance recommendation keeps running (and stays in the fleet's
+        # instance list) until the manager terminates it, so it must not be
+        # mistaken for new capacity in the meantime.
+        self.retired_instances = set()
+        # instance_id -> time.monotonic() at which its newcomer processes were
+        # spawned; cleared once they are admitted.
+        self.newcomer_spawn_times = {}
+        # Seconds a newcomer process needs to register with the coordinator.
+        self.newcomer_register_wait = 5
+        # Seconds between checks on an instance that is booting (replacement)
+        # or being vacated (retire_instances).
+        self.instance_poll_interval = 5
+        self._last_newcomer_spawn = 0.0
+        self._preparing = {}      # instance_id -> preparation task
+        self._background = set()  # references to fire-and-forget tasks
+        self._output_pos = {}     # application output path -> bytes scanned
+        self._spawn_lock = None
+        self._spawn_lock_loop = None
 
     def create_placement_group(self, group_name, strategy='cluster'):
         """
@@ -243,6 +273,35 @@ class CharmCloudManager:
             print(f"Unexpected error deleting launch template {template_name}: {e}")
             raise
 
+    @staticmethod
+    def _wait_for_fleet(ec2_client, fleet_id, fleet_specs, timeout, min_wait=30,
+                        poll=10):
+        """
+        Wait until a new fleet is fully fulfilled, or its on-demand part is and
+        min_wait seconds have passed. On timeout without the on-demand part,
+        delete the fleet (nothing else knows about it yet) and raise.
+        """
+        spec = fleet_specs['TargetCapacitySpecification']
+        total = spec['TotalTargetCapacity']
+        on_demand = spec.get('OnDemandTargetCapacity', 0)
+        start = time.monotonic()
+        while True:
+            time.sleep(poll)
+            fleet = ec2_client.describe_fleets(FleetIds=[fleet_id])['Fleets'][0]
+            got = fleet.get('FulfilledCapacity', 0)
+            got_od = fleet.get('FulfilledOnDemandCapacity', 0)
+            waited = time.monotonic() - start
+            if got >= total or (got_od >= on_demand and waited >= min_wait):
+                print(f"Fleet {fleet_id}: {got:g}/{total} fulfilled "
+                      f"({got_od:g}/{on_demand} on-demand) after {waited:.0f}s")
+                return
+            if waited > timeout:
+                ec2_client.delete_fleets(FleetIds=[fleet_id], TerminateInstances=True)
+                raise RuntimeError(
+                    f"fleet {fleet_id}: on-demand capacity {got_od:g}/{on_demand} after "
+                    f"{waited:.0f}s; deleted the fleet. Last fleet errors: "
+                    f"{[e.get('ErrorMessage') for e in fleet.get('Errors', [])][-3:]}")
+
     def launch(
             self,
             launch_template_id,
@@ -253,7 +312,9 @@ class CharmCloudManager:
             fleet_type='instant',
             subnet_ids=None,
             gpu_enabled=False,
-            fleet_id=None
+            fleet_id=None,
+            capacity_rebalance=False,
+            launch_timeout=300
     ):
         """
         Launch an EC2 Fleet with a mix of on-demand and spot instances.
@@ -267,7 +328,17 @@ class CharmCloudManager:
             fleet_type (str): Type of fleet ('instant', 'request', or 'maintain')
             subnet_ids (list): List of subnet IDs to launch instances in
             gpu_enabled (bool): If True, use GPU count for target capacity, otherwise use vCPU count
-            
+            capacity_rebalance (bool): Have the fleet launch a replacement as soon
+                as a spot instance receives a rebalance recommendation, rather
+                than after it is interrupted. Requires fleet_type='maintain';
+                applies only when creating a fleet, not to an existing fleet_id.
+            launch_timeout (int): For a new 'maintain' or 'request' fleet, seconds
+                to wait for its on-demand instances (the job's master is one).
+                Returns once the whole target is fulfilled, or once the on-demand
+                part is and at least 30 s have passed; spot capacity that comes
+                later is left to the caller. Raises RuntimeError if the
+                on-demand part is not fulfilled in time.
+
         Returns:
             dict: Contains fleet response and detailed information about launched 
                   instances
@@ -377,7 +448,21 @@ class CharmCloudManager:
                 'AllocationStrategy': spot_allocation_strategy,  # Better for price per unit (vCPU/GPU)
                 'InstanceInterruptionBehavior': 'terminate'
             }
-        
+            if capacity_rebalance:
+                if fleet_type != 'maintain':
+                    print(f"WARNING: capacity rebalancing requires a 'maintain' fleet; "
+                          f"not enabled for fleet type '{fleet_type}'")
+                else:
+                    # 'launch' rather than 'launch-before-terminate': EC2 starts
+                    # the replacement but leaves the at-risk instance running,
+                    # and the manager terminates it once the application has
+                    # vacated it. A fixed termination delay could fire while the
+                    # rescale is still deferred (monitor_instances) and take
+                    # live PEs down with it.
+                    fleet_specs['SpotOptions']['MaintenanceStrategies'] = {
+                        'CapacityRebalance': {'ReplacementStrategy': 'launch'}
+                    }
+
         # Add on-demand options
         if on_demand_count > 0:
             fleet_specs['OnDemandOptions'] = {
@@ -399,7 +484,11 @@ class CharmCloudManager:
                     f"Successfully created EC2 Fleet {fleet_id} with "
                     f"{on_demand_count} on-demand and {spot_count} spot instances"
                 )
-                time.sleep(30)
+                if fleet_type == 'instant':
+                    time.sleep(30)
+                else:
+                    self._wait_for_fleet(ec2_client, fleet_id, fleet_specs,
+                                         launch_timeout)
             else:
                 print(f"Using existing fleet ID: {fleet_id}")
                 fleet_response = {'FleetId': fleet_id}
@@ -502,6 +591,10 @@ class CharmCloudManager:
                     print(f"Warning: Not all instances reached running state: {e}")
             
             # Get detailed information about all instances
+            # Initialized outside the branch below: a fleet that fulfils no
+            # instances at all (capacity shortage) would otherwise raise
+            # UnboundLocalError here instead of reporting the shortage.
+            unique_instance_types = []
             if instances_info['all_instances']:
                 detailed_instances = ec2_client.describe_instances(
                     InstanceIds=instances_info['all_instances']
@@ -511,7 +604,6 @@ class CharmCloudManager:
                 
                 # Process and add detailed information
                 detailed_info = []
-                unique_instance_types = []
                 for reservation in detailed_instances['Reservations']:
                     for instance in reservation['Instances']:
                         # Determine if it's spot or on-demand
@@ -1055,8 +1147,9 @@ class CharmCloudManager:
                     # Wait for both tasks to complete
                     await asyncio.gather(stdout_task, stderr_task)
                     
-                    # Get the exit status
-                    exit_status = await process.wait()
+                    # Get the exit status. wait() returns an SSHCompletedProcess;
+                    # returncode is the exit status, or -signal if killed.
+                    exit_status = (await process.wait()).returncode
                     print(f"\nCommand exited with status {exit_status}")
                     
                     if capture_output:
@@ -1089,93 +1182,226 @@ class CharmCloudManager:
                 fout.close()
                 ferr.close()
 
-    async def check_interruptions(self, instances, interrupted_instances):
-        """
-        Monitor EC2 instances for spot interruption notices using CloudWatch Events.
-        
-        Args:
-            instance_ids (list): List of instance IDs to monitor.
-            window_seconds (int, optional): Time window in seconds to check for interruption notices.
-                                        Default is 60 seconds (1 minute).
-        
-        Returns:
-            dict: Dictionary of instances with interruption notices and their details
-        """
-        # Validate input
-        if not instances:
-            raise ValueError("At least one instance ID must be provided")
-        
-        check_command = (
-            "TOKEN=`curl -X PUT \"http://169.254.169.254/latest/api/token\" "
-            "-H \"X-aws-ec2-metadata-token-ttl-seconds: 21600\"` && "
-            "curl -S http://169.254.169.254/latest/meta-data/spot/instance-action "
-            "-H \"X-aws-ec2-metadata-token: $TOKEN\""
-        )
+    # Where the coordinator logs on the master: not /dev/shm, which the
+    # rescale path wipes.
+    COORDINATOR_LOG = '/tmp/charm_coordinator.log'
 
-        num_interruptions = 0
-        for instance in instances:
-            if instance['lifecycle'] == 'spot':
-                # Check for interruption notice using instance metadata
-                try:
-                    print("Checking instance: ", instance['instance_id'], 
-                          instance['public_dns'])
-                    result = await self.run_command(check_command, instance['public_dns'],
-                                                    capture_output=True)
-                    output = result['stdout'] if isinstance(result, dict) else result
-                    if "\"action\":\"terminate\"" in output:
-                        print(f"Instance {instance['instance_id']} has a spot interruption notice.")
-                        interrupted_instances.append(instance['instance_id'])
-                        num_interruptions += 1
-                except Exception as e:
-                    print(f"Error checking instance {instance['instance_id']}: {str(e)}")
-        
-        return num_interruptions, interrupted_instances
-    
-    def check_replacement_instances(self, instance_ids, fleet_id):
+    async def wait_for_ssh(self, instance, timeout=600):
+        """Block until `instance` runs a command over SSH; TimeoutError if it never does."""
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                status = await asyncio.wait_for(
+                    self.run_command('true', instance['public_dns']), timeout=30)
+            except asyncio.TimeoutError:
+                status = None
+            if status == 0:
+                return
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"{instance['instance_id']} did not accept SSH "
+                                   f"within {timeout}s")
+            await asyncio.sleep(self.instance_poll_interval)
+
+    async def copy_files_to(self, instance, files):
+        """Copy (local path, remote path) pairs to `instance`, keeping file modes."""
+        async with asyncssh.connect(host=instance['public_dns'], username='ec2-user',
+                                    client_keys=[self.key_path],
+                                    known_hosts=None) as conn:
+            for local_path, remote_path in files:
+                await asyncssh.scp(local_path, (conn, remote_path), preserve=True)
+        print(f"Copied {len(files)} file(s) to {instance['instance_id']}")
+
+    # Reads both instance-metadata notices in a single SSH session. Prints one
+    # "<path>=<json>" line per notice, with the JSON empty when the notice is
+    # absent (curl -f prints nothing on the 404).
+    METADATA_NOTICES_COMMAND = (
+        "TOKEN=$(curl -s -X PUT http://169.254.169.254/latest/api/token "
+        "-H 'X-aws-ec2-metadata-token-ttl-seconds: 21600'); "
+        "for p in spot/instance-action events/recommendations/rebalance; do "
+        "printf '%s=' \"$p\"; "
+        "curl -s -f -H \"X-aws-ec2-metadata-token: $TOKEN\" "
+        "\"http://169.254.169.254/latest/meta-data/$p\" | tr -d '\\n'; "
+        "echo; done"
+    )
+
+    @staticmethod
+    def parse_metadata_notices(output):
+        """
+        Parse the output of METADATA_NOTICES_COMMAND.
+
+        Returns:
+            tuple: (spot interruption action such as 'terminate', or None;
+                    rebalance recommendation notice time, or None)
+        """
+        action = notice_time = None
+        for line in output.splitlines():
+            path, sep, payload = line.partition('=')
+            if not sep or not payload.strip():
+                continue
+            try:
+                doc = json.loads(payload)
+            except ValueError:
+                continue  # an error page, not a notice
+            if not isinstance(doc, dict):
+                continue
+            if path == 'spot/instance-action':
+                action = doc.get('action')
+            elif path == 'events/recommendations/rebalance':
+                notice_time = doc.get('noticeTime')
+        return action, notice_time
+
+    async def check_interruptions(self, instances, interrupted_instances,
+                                  track_rebalance=False):
+        """
+        Poll the instance metadata of every spot instance in `instances` for a
+        spot interruption notice and, if track_rebalance, an EC2 rebalance
+        recommendation. All instances are queried concurrently, each over one
+        SSH session.
+
+        An instance with a new interruption notice is appended to
+        interrupted_instances (once). A new rebalance recommendation is
+        recorded in self.rebalance_instances with the time it was first seen.
+
+        Returns:
+            tuple: (number of new interruption notices, interrupted_instances)
+        """
+        if not instances:
+            raise ValueError("At least one instance must be provided")
+
+        spot = [i for i in instances if i['lifecycle'] == 'spot']
+        results = await asyncio.gather(
+            *(self.run_command(self.METADATA_NOTICES_COMMAND, i['public_dns'],
+                               capture_output=True)
+              for i in spot),
+            return_exceptions=True)
+
+        now = time.monotonic()
+        num_new = 0
+        for instance, result in zip(spot, results):
+            instance_id = instance['instance_id']
+            if isinstance(result, BaseException):
+                print(f"Error checking instance {instance_id}: {result!r}")
+                continue
+            if result['exit_status'] != 0:
+                print(f"Error checking instance {instance_id}: {result['stderr'].strip()}")
+                continue
+            action, notice_time = self.parse_metadata_notices(result['stdout'])
+            if action and instance_id not in interrupted_instances:
+                print(f"Instance {instance_id} has a spot interruption notice "
+                      f"(action: {action}).")
+                interrupted_instances.append(instance_id)
+                num_new += 1
+            if (track_rebalance and notice_time
+                    and instance_id not in self.rebalance_instances):
+                print(f"Instance {instance_id} has a rebalance recommendation "
+                      f"(notice time {notice_time}).")
+                self.rebalance_instances[instance_id] = now
+
+        return num_new, interrupted_instances
+
+    def find_new_fleet_instances(self, fleet_id):
+        """
+        IDs of the fleet's instances that the manager is not tracking yet: not
+        a job member, not a replacement (ready or being prepared), and not an
+        instance the job has vacated or is about to lose.
+        """
+        ec2_client = boto3.client('ec2', region_name=self.region_name)
+        fleet_instance_ids = []
+        kwargs = {'FleetId': fleet_id}
+        while True:
+            response = ec2_client.describe_fleet_instances(**kwargs)
+            fleet_instance_ids += [i['InstanceId'] for i in response['ActiveInstances']]
+            if not response.get('NextToken'):
+                break
+            kwargs['NextToken'] = response['NextToken']
+
+        known = {i['instance_id'] for i in self.active_instances}
+        known.update(i['instance_id'] for i in self.replacement_instances)
+        known.update(self._preparing)
+        known.update(self.retired_instances)
+        known.update(self.interrupted_instances)
+        return [iid for iid in fleet_instance_ids if iid not in known]
+
+    def instance_state(self, instance_id):
+        """EC2 state name of an instance, e.g. 'running' or 'terminated'."""
+        ec2_client = boto3.client('ec2', region_name=self.region_name)
+        response = ec2_client.describe_instances(InstanceIds=[instance_id])
+        return response['Reservations'][0]['Instances'][0]['State']['Name']
+
+    def describe_new_instance(self, instance_id):
+        """
+        The record of a newly launched instance, in the format of
+        active_instances, once it is running; None while it is still pending.
+        """
         ec2_client = boto3.client('ec2', region_name=self.region_name)
         try:
-            # Get all instances in the fleet
-            fleet_instances = ec2_client.describe_fleet_instances(FleetId=fleet_id)
-            active_instance_ids = [
-                instance['InstanceId'] for instance in fleet_instances['ActiveInstances']
-            ]
-
-            # Find instances that are not in the provided instance_ids
-            new_instances = [
-                instance_id for instance_id in active_instance_ids \
-                    if instance_id not in instance_ids and instance_id not in self.interrupted_instances
-            ]
-
-            # Get detailed information about the new instances
-            if new_instances:
-                instances_response = ec2_client.describe_instances(InstanceIds=new_instances)
-                detailed_instances = []
-                for reservation in instances_response['Reservations']:
-                    for instance in reservation['Instances']:
-                        instance_info = {
-                            'instance_id': instance['InstanceId'],
-                            'instance_type': instance['InstanceType'],
-                            'lifecycle': 'spot' if 'InstanceLifecycle' in instance and instance['InstanceLifecycle'] == 'spot' else 'on-demand',
-                            'private_dns': instance.get('PrivateDnsName', 'N/A'),
-                            'public_dns': instance.get('PublicDnsName', 'N/A'),
-                            'private_ip': instance.get('PrivateIpAddress', 'N/A'),
-                            'public_ip': instance.get('PublicIpAddress', 'N/A'),
-                            'vcpus': self.get_vcpus([instance['InstanceType']]).get(instance['InstanceType'], -1),
-                            'gpus': self.get_gpus([instance['InstanceType']]).get(instance['InstanceType'], 0)
-                        }
-                        detailed_instances.append(instance_info)
-                waiter = ec2_client.get_waiter('instance_running')
-                try:
-                    waiter.wait(InstanceIds=new_instances)
-                except Exception as e:
-                    print(f"Warning: Not all instances reached running state: {e}")
-                time.sleep(30)
-                return detailed_instances
-            else:
-                return []
-        except Exception as e:
-            print(f"Error checking replacement instances: {e}")
+            response = ec2_client.describe_instances(InstanceIds=[instance_id])
+        except ec2_client.exceptions.ClientError as e:
+            # A just-launched instance can be briefly invisible to the API.
+            if e.response.get('Error', {}).get('Code') == 'InvalidInstanceID.NotFound':
+                return None
             raise
+        instance = response['Reservations'][0]['Instances'][0]
+        state = instance['State']['Name']
+        if state == 'pending':
+            return None
+        if state != 'running':
+            raise RuntimeError(f"instance {instance_id} is {state}")
+        instance_type = instance['InstanceType']
+        return {
+            'instance_id': instance_id,
+            'instance_type': instance_type,
+            'lifecycle': 'spot' if instance.get('InstanceLifecycle') == 'spot' else 'on-demand',
+            'private_dns': instance.get('PrivateDnsName', 'N/A'),
+            'public_dns': instance.get('PublicDnsName', 'N/A'),
+            'private_ip': instance.get('PrivateIpAddress', 'N/A'),
+            'public_ip': instance.get('PublicIpAddress', 'N/A'),
+            'availability_zone': instance['Placement']['AvailabilityZone'],
+            'vcpus': self.get_vcpus([instance_type]).get(instance_type, -1),
+            'gpus': self.get_gpus([instance_type]).get(instance_type, 0),
+        }
+
+    async def prepare_replacement(self, instance_id, master, app_info, setup_command=None,
+                                  gpu_enabled=False, ready_timeout=900, push_files=None):
+        """
+        Bring new fleet capacity to the point where admitting it costs the
+        rescale nothing: wait until the instance runs and accepts SSH, copy
+        push_files and run setup_command on it, and spawn its newcomer
+        processes, which register
+        with the coordinator (and initialise CUDA for GPU jobs) while the
+        application keeps running. The instance is then appended to
+        self.replacement_instances. On failure the instance is dropped and the
+        next fleet poll rediscovers it and tries again.
+        """
+        deadline = time.monotonic() + ready_timeout
+        try:
+            info = None
+            while info is None:
+                info = await asyncio.to_thread(self.describe_new_instance, instance_id)
+                if info is None:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(f"still pending after {ready_timeout}s")
+                    await asyncio.sleep(self.instance_poll_interval)
+
+            await self.wait_for_ssh(info, timeout=max(0, deadline - time.monotonic()))
+            if push_files:
+                await self.copy_files_to(info, push_files)
+            if setup_command:
+                status = await self.run_command(setup_command, info['public_dns'])
+                if status != 0:
+                    print(f"[monitor] WARNING: setup command exited with status "
+                          f"{status} on {instance_id}")
+
+            await self.spawn_newcomers(master, [info], app_info, gpu_enabled=gpu_enabled)
+            self.replacement_instances.append(info)
+            print(f"[monitor] replacement {instance_id} ({info['instance_type']}) is "
+                  f"ready: {self._units(info, gpu_enabled)} newcomer PE(s) waiting")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            print(f"[monitor] could not prepare replacement {instance_id}: {e!r}")
+        finally:
+            self._preparing.pop(instance_id, None)
     
     def parse_charmrun_command(self, command):
         """
@@ -1235,15 +1461,18 @@ class CharmCloudManager:
             'ccs_port': ccs_port,
         }
 
+    @staticmethod
+    def _units(instance, gpu_enabled=False):
+        """PEs an instance contributes: one per GPU in GPU mode, else one per core."""
+        if gpu_enabled and instance.get('gpus', 0) > 0:
+            return instance['gpus']
+        return instance['vcpus']
+
     def find_killed_pes(self, interrupted_instances, gpu_enabled=False):
         killed = []
         current_pes = 0
         for i, instance in enumerate(self.active_instances):
-            # Use GPU count if gpu_enabled and instance has GPUs, otherwise use vCPUs
-            if gpu_enabled and instance.get('gpus', 0) > 0:
-                instance_units = instance['gpus']
-            else:
-                instance_units = instance['vcpus']
+            instance_units = self._units(instance, gpu_enabled)
 
             if instance['instance_id'] in interrupted_instances:
                 if i == 0:
@@ -1256,9 +1485,91 @@ class CharmCloudManager:
             current_pes += instance_units
         return killed
 
+    def _start_background(self, coro):
+        """Run coro as a task the manager holds a reference to until it ends."""
+        task = asyncio.create_task(coro)
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+        return task
+
+    def _get_spawn_lock(self):
+        # One lock per event loop: drivers such as run_endtoend.py reuse a
+        # manager across successive asyncio.run() calls.
+        loop = asyncio.get_running_loop()
+        if self._spawn_lock_loop is not loop:
+            self._spawn_lock = asyncio.Lock()
+            self._spawn_lock_loop = loop
+        return self._spawn_lock
+
+    async def spawn_newcomers(self, master, instances, app_info, gpu_enabled=False):
+        """
+        Start one newcomer process per PE on each of `instances` that does not
+        have them yet, pointed at the coordinator on the master. The processes
+        register with the coordinator and wait for a COMMIT to admit them; they
+        live for the rest of the run.
+
+        The coordinator admits newcomers in registration order, while
+        find_killed_pes assumes each instance's PEs are contiguous and in the
+        order the instances were added. Spawning is therefore serialised
+        across instances: each instance's processes get newcomer_register_wait
+        seconds to register before the next instance's are started.
+        """
+        # Coordinator listens for newcomer registration on (40000 + ccs_port).
+        coordinator_addr = f"{master['private_ip']}:{40000 + app_info['ccs_port']}"
+        app_binary = app_info['app_binary']
+        app_args_str = ' '.join(app_info['app_args'])
+        workdir = os.path.dirname(app_binary) or '.'
+        # Same env as the main ranks (e.g. UCX transport overrides); output to
+        # a per-host file so a newcomer that dies at startup leaves evidence
+        # (async capture of a fire-and-forget task loses it otherwise).
+        newcomer_env = getattr(self, 'newcomer_env', '')
+        newcomer_cmd = (
+            f"cd {workdir} && "
+            f"{newcomer_env} {app_binary} +newcomer "
+            f"+coordinator {coordinator_addr} "
+            f"+restart /dev/shm {app_args_str} "
+            f">> /tmp/charm_newcomer.log 2>&1"
+        ).replace('  ', ' ')
+
+        async with self._get_spawn_lock():
+            for instance in instances:
+                instance_id = instance['instance_id']
+                if instance_id in self.newcomer_spawn_times:
+                    continue  # pre-spawned by prepare_replacement
+                gap = (self._last_newcomer_spawn + self.newcomer_register_wait
+                       - time.monotonic())
+                if gap > 0:
+                    await asyncio.sleep(gap)
+                num_new_pes = self._units(instance, gpu_enabled)
+                for _ in range(num_new_pes):
+                    # Fire and forget: newcomers live for the duration of the app
+                    self._start_background(
+                        self.run_command(newcomer_cmd, instance['public_dns']))
+                self._last_newcomer_spawn = time.monotonic()
+                self.newcomer_spawn_times[instance_id] = self._last_newcomer_spawn
+                print(f"Spawned {num_new_pes} newcomer process(es) on {instance_id}")
+
     async def send_signal(self, master, interrupted_instances, new_instances, app_info,
                           gpu_enabled=False):
-        client = "/home/ec2-user/charm/examples/charm++/shrink_expand/client"
+        """
+        Request one rescaling operation that removes the PEs of
+        `interrupted_instances` (instance IDs) and admits `new_instances`
+        (instance records) in a single coordinator COMMIT. Newcomer processes
+        are spawned on any of new_instances that do not have them yet.
+
+        The request is asynchronous: the runtime applies it at its next load
+        balancing step. active_instances is updated to the post-rescale
+        membership immediately.
+
+        Returns:
+            dict: {'removed': [records of the removed instances],
+                   'added': [records of the added instances]}
+        """
+        # Default is the client on the Reconverse/LCI images, built in the
+        # source example directory; callers using another layout set
+        # mgr.client_path.
+        client = getattr(self, 'client_path',
+                         "/home/ec2-user/charm/examples/charm++/shrink_expand/client")
 
         # Never send a kill request for the master (owns PE 0)
         master_id = self.active_instances[0]['instance_id']
@@ -1268,53 +1579,24 @@ class CharmCloudManager:
         killed_pes = self.find_killed_pes(interrupted_instances, gpu_enabled=gpu_enabled)
 
         # Total processing units before any rescale (what client expects as <old_npes>)
-        if gpu_enabled:
-            total_active_units = sum(
-                [i.get('gpus', 0) if i.get('gpus', 0) > 0 else i['vcpus']
-                 for i in self.active_instances])
-            total_new_units = sum(
-                [i.get('gpus', 0) if i.get('gpus', 0) > 0 else i['vcpus']
-                 for i in new_instances])
-        else:
-            total_active_units = sum([i['vcpus'] for i in self.active_instances])
-            total_new_units = sum([i['vcpus'] for i in new_instances])
+        total_active_units = sum(self._units(i, gpu_enabled) for i in self.active_instances)
+        total_new_units = sum(self._units(i, gpu_enabled) for i in new_instances)
 
         ccs_port = app_info['ccs_port']
 
-        # Expansion: spawn one newcomer process per new PE before issuing the client request.
-        # Coordinator listens for newcomer registration on (40000 + ccs_port).
         if new_instances:
-            newcomer_port = 40000 + ccs_port
-            coordinator_addr = f"{master['private_ip']}:{newcomer_port}"
-            app_binary = app_info['app_binary']
-            app_args_str = ' '.join(app_info['app_args'])
-            workdir = os.path.dirname(app_binary) or '.'
-
-            newcomer_tasks = []
-            for instance in new_instances:
-                if gpu_enabled and instance.get('gpus', 0) > 0:
-                    num_new_pes = instance['gpus']
-                else:
-                    num_new_pes = instance['vcpus']
-
-                for _ in range(num_new_pes):
-                    newcomer_cmd = (
-                        f"cd {workdir} && "
-                        f"{app_binary} +newcomer +coordinator {coordinator_addr} "
-                        f"+restart /dev/shm {app_args_str}"
-                    )
-                    # Fire and forget: newcomers live for the duration of the app
-                    newcomer_tasks.append(
-                        asyncio.create_task(
-                            self.run_command(newcomer_cmd, instance['public_dns'])
-                        )
-                    )
-
-            print(f"Spawned {len(newcomer_tasks)} newcomer processes "
-                  f"({len(new_instances)} new instance(s)); waiting for registration...")
-            # TODO: replace fixed sleep with a real readiness check (e.g. poll TCP
-            # established connections on coordinator port, or wait on a stdout pattern)
-            await asyncio.sleep(5)
+            await self.spawn_newcomers(master, new_instances, app_info,
+                                       gpu_enabled=gpu_enabled)
+            # The COMMIT admits only newcomers that have registered by then.
+            # Ones pre-spawned by the monitor registered long ago; ones spawned
+            # just now need a moment.
+            # TODO: replace fixed wait with a real readiness check (e.g. poll the
+            # coordinator's pending queue)
+            latest = max(self.newcomer_spawn_times[i['instance_id']] for i in new_instances)
+            delay = latest + self.newcomer_register_wait - time.monotonic()
+            if delay > 0:
+                print(f"Waiting {delay:.1f}s for newcomers to register...")
+                await asyncio.sleep(delay)
 
         rescale_command = (
             f"{client} {master['private_ip']} {ccs_port} {total_active_units} "
@@ -1323,12 +1605,25 @@ class CharmCloudManager:
         )
         await self.run_command(rescale_command, master['public_dns'])
 
-        new_active_instances = []
-        for instance in self.active_instances:
-            if instance['instance_id'] not in interrupted_instances:
-                new_active_instances.append(instance)
-        self.active_instances = new_active_instances + new_instances
-        
+        removed_ids = set(interrupted_instances)
+        removed = [i for i in self.active_instances if i['instance_id'] in removed_ids]
+        self.active_instances = (
+            [i for i in self.active_instances if i['instance_id'] not in removed_ids]
+            + list(new_instances))
+
+        for instance in removed:
+            self.rebalance_instances.pop(instance['instance_id'], None)
+            self.retired_instances.add(instance['instance_id'])
+        self.interrupted_instances = [
+            iid for iid in self.interrupted_instances if iid not in removed_ids]
+        added_ids = {i['instance_id'] for i in new_instances}
+        for instance_id in added_ids:
+            # Admitted: a later re-add of the same instance needs new processes.
+            self.newcomer_spawn_times.pop(instance_id, None)
+            self.retired_instances.discard(instance_id)
+        self.replacement_instances = [
+            i for i in self.replacement_instances if i['instance_id'] not in added_ids]
+
         # # Recalculate and print updated cost
         # if len(new_instances) > 0:
         #     total_cost_per_hour = self.calculate_fleet_cost(self.active_instances)
@@ -1336,33 +1631,288 @@ class CharmCloudManager:
         #     print(f"Total cost per hour: ${total_cost_per_hour:.4f}")
         #     print(f"Active instances: {len(self.active_instances)}")
         #     print(f"Total vCPUs: {sum([i['vcpus'] for i in self.active_instances])}")
-    
+
+        return {'removed': removed, 'added': list(new_instances)}
+
+    def plan_rescale(self, capacity_rebalance=True, rebalance_timeout=120, now=None):
+        """
+        Decide whether to rescale now, following the capacity rebalancing
+        policy of ASHES '26 (Sec. III-C2), retained in CANOPIE '26 (Sec. V-B).
+        A rescale is triggered by
+
+          * an interruption notice on a job member (emergency override),
+          * every at-risk member having a ready replacement (complete
+            replacement), or
+          * rebalance_timeout seconds since the oldest outstanding rebalance
+            recommendation (timeout), so that ready replacements do not sit
+            idle waiting for the rest.
+
+        The operation uses the capacity that is ready: replacements go first to
+        interrupted members, then to at-risk members, oldest recommendation
+        first. At-risk members left without a replacement keep running.
+        Replacements with no at-risk member to wait for (new capacity after an
+        interruption, or instances the fleet launched late) are admitted at
+        once.
+
+        Returns:
+            None to wait, or (reason, IDs of members to remove,
+            replacement records to admit).
+        """
+        now = time.monotonic() if now is None else now
+        members = {i['instance_id'] for i in self.active_instances[1:]}  # never the master
+        interrupted = [iid for iid in dict.fromkeys(self.interrupted_instances)
+                       if iid in members]
+        at_risk = []
+        if capacity_rebalance:
+            at_risk = [iid for iid in self.rebalance_instances
+                       if iid in members and iid not in interrupted]
+        ready = list(self.replacement_instances)
+
+        if interrupted:
+            reason = 'interruption notice'
+        elif not ready:
+            return None
+        elif not at_risk:
+            reason = 'new capacity'
+        elif len(ready) >= len(at_risk):
+            reason = 'all at-risk instances replaced'
+        elif now - self.rebalance_instances[at_risk[0]] >= rebalance_timeout:
+            reason = 'rebalance timeout'
+        else:
+            return None
+
+        spare = max(0, len(ready) - len(interrupted))
+        return reason, interrupted + at_risk[:spare], ready
+
+    # Printed by PE 0 after every rescale, once the application has resumed,
+    # on every machine layer (ckcheckpoint.C).
+    RESCALE_DONE_RE = re.compile(r'Rescale timing \(PE 0\)')
+    # Printed by PE 0 (UCX) when a COMMIT admits fewer newcomers than requested.
+    NEWCOMER_SHORTFALL_RE = re.compile(
+        r'coordinator: requested \d+ newcomers, only \d+ available')
+
+    def scan_rescale_progress(self, path):
+        """
+        Scan the application output appended to `path` since the last call.
+
+        Returns:
+            tuple: (number of rescales completed, [lines worth a warning])
+        """
+        pos = self._output_pos.get(path, 0)
+        try:
+            with open(path, 'rb') as f:
+                f.seek(pos)
+                data = f.read()
+        except FileNotFoundError:
+            return 0, []
+        end = data.rfind(b'\n') + 1  # leave a partial last line for next time
+        self._output_pos[path] = pos + end
+        completed, warnings = 0, []
+        for line in data[:end].decode(errors='replace').splitlines():
+            if self.RESCALE_DONE_RE.search(line):
+                completed += 1
+            elif self.NEWCOMER_SHORTFALL_RE.search(line):
+                warnings.append(line.strip())
+        return completed, warnings
+
+    @staticmethod
+    def _app_process_pattern(app_info):
+        """
+        pgrep -f pattern for the application's processes on a worker. It
+        matches the application's directory, not its file name: the binary is
+        often a wrapper (jacobi2d_norand exec's jacobi2d under setarch -R), so
+        no running process carries the wrapper's name, and on a worker only
+        application processes run from that directory. A relative path names
+        no directory worth matching, so the file name is used for one.
+        """
+        binary = app_info['app_binary']
+        token = (os.path.dirname(binary) + '/' if os.path.isabs(binary)
+                 else os.path.basename(binary))
+        # The [x]yz form keeps pgrep from matching the shell running it.
+        return f"[{token[0]}]{re.escape(token[1:])}"
+
+    async def drop_reclaimed_replacements(self, app_info):
+        """
+        Drop ready replacements that received a spot interruption notice before
+        being admitted. Their newcomers are stopped as well: a COMMIT admits
+        waiting newcomers by count in registration order, and the coordinator
+        forgets a newcomer only once its connection closes.
+        """
+        notified = []
+        await self.check_interruptions(self.replacement_instances, notified)
+        dropped = [r for r in self.replacement_instances if r['instance_id'] in notified]
+        if not dropped:
+            return
+        self.replacement_instances = [r for r in self.replacement_instances
+                                      if r['instance_id'] not in notified]
+        kill = f"pkill -f {shlex.quote(self._app_process_pattern(app_info))}"
+        for instance in dropped:
+            instance_id = instance['instance_id']
+            print(f"[monitor] replacement {instance_id} is being reclaimed before "
+                  f"admission; dropping it")
+            self.retired_instances.add(instance_id)
+            self.newcomer_spawn_times.pop(instance_id, None)
+            await self.run_command(kill, instance['public_dns'])
+
+    async def retire_instances(self, instances, app_info, exit_timeout=120):
+        """
+        Terminate instances the application has vacated, each once no
+        application process is left on it. An instance still running one
+        after exit_timeout seconds is left alone: the rescale that was to
+        vacate it may not have been applied.
+        """
+        pattern = self._app_process_pattern(app_info)
+        check = f"pgrep -f {shlex.quote(pattern)} > /dev/null && echo RUNNING || echo EXITED"
+
+        async def retire(instance):
+            instance_id = instance['instance_id']
+            deadline = time.monotonic() + exit_timeout
+            while True:
+                result = await self.run_command(check, instance['public_dns'],
+                                                capture_output=True)
+                if result['exit_status'] == 0 and 'EXITED' in result['stdout']:
+                    break
+                if result['exit_status'] != 0:
+                    # Unreachable: fine if EC2 is already taking it down.
+                    state = await asyncio.to_thread(self.instance_state, instance_id)
+                    if state in ('shutting-down', 'terminated'):
+                        return
+                if time.monotonic() > deadline:
+                    print(f"[monitor] WARNING: could not confirm the application left "
+                          f"{instance_id} within {exit_timeout}s; not terminating it")
+                    return
+                await asyncio.sleep(self.instance_poll_interval)
+            await asyncio.to_thread(self.terminate_instances, [instance_id])
+
+        results = await asyncio.gather(*(retire(i) for i in instances),
+                                       return_exceptions=True)
+        for instance, result in zip(instances, results):
+            if isinstance(result, Exception):
+                print(f"[monitor] could not retire {instance['instance_id']}: {result!r}")
+
+    def terminate_instances(self, instance_ids):
+        """Terminate EC2 instances by ID and return the API response."""
+        if not instance_ids:
+            return {}
+        ec2_client = boto3.client('ec2', region_name=self.region_name)
+        print(f"Terminating {len(instance_ids)} instance(s): {list(instance_ids)}")
+        response = ec2_client.terminate_instances(InstanceIds=list(instance_ids))
+        for change in response.get('TerminatingInstances', []):
+            print(f"  {change['InstanceId']}: {change['PreviousState']['Name']} -> "
+                  f"{change['CurrentState']['Name']}")
+        return response
+
     async def monitor_instances(self, fleet_id, app_info, timeout=10, setup_command=None,
-                                 gpu_enabled=False):
-        while True:
-            instance_ids = [instance['instance_id'] for instance in self.active_instances]
-            num_interruptions, self.interrupted_instances = await self.check_interruptions(
-                self.active_instances, self.interrupted_instances)
-            new_instances = self.check_replacement_instances(instance_ids, fleet_id)
+                                 gpu_enabled=False, capacity_rebalance=False,
+                                 rebalance_timeout=120, app_output=None,
+                                 rescale_timeout=600, push_files=None):
+        """
+        Watch the fleet every `timeout` seconds and rescale the application in
+        response to spot interruptions and new capacity.
 
-            # send signal to application to shrink/expand
-            if num_interruptions > 0 or len(new_instances) > 0:
-                print("ACTIVE INSTANCES: ", len(self.active_instances))
+        Without capacity_rebalance the response is reactive: an interruption
+        notice shrinks the job, and the replacement EC2 launches once the
+        instance is gone is admitted by a later expansion.
 
-                if setup_command and new_instances:
-                    setup_tasks = []
-                    for instance in new_instances:
-                        setup_tasks.append(
-                            asyncio.create_task(self.run_command(setup_command, instance['public_dns']))
-                        )
-                    await asyncio.gather(*setup_tasks)
+        With capacity_rebalance (for a fleet launched with
+        capacity_rebalance=True), a rebalance recommendation marks a member at
+        risk and EC2 launches a replacement for it. The replacement is prepared
+        in the background (prepare_replacement) while the job keeps running at
+        full capacity, and the rescale that swaps at-risk members for
+        replacements is deferred per plan_rescale, so that a batch of
+        replacements costs one combined rescaling operation.
 
-                master = self.active_instances[0]
-                print("Sending signal to master: ", master['private_ip'])
-                await self.send_signal(master, self.interrupted_instances, new_instances,
-                                       app_info=app_info, gpu_enabled=gpu_enabled)
+        At most one rescale request is outstanding. The runtime applies a
+        request at its next load balancing step and reads it against the PE
+        numbering current at that point, so the next request waits until PE 0
+        reports the previous one complete in `app_output` (the captured
+        application output), for at most rescale_timeout seconds. Vacated
+        instances are terminated once the application has exited on them.
+        """
+        master = self.active_instances[0]
+        inflight = None
+        if app_output is None:
+            print("[monitor] WARNING: no application output to follow; rescale "
+                  "requests will not wait for the previous one to complete")
+        try:
+            while True:
+                try:
+                    # 1. Has the outstanding request been applied?
+                    completed, warnings = (self.scan_rescale_progress(app_output)
+                                           if app_output else (0, []))
+                    for line in warnings:
+                        print(f"[monitor] WARNING: {line}")
+                    if inflight is not None:
+                        waited = time.monotonic() - inflight['sent_at']
+                        finished = completed > 0 or app_output is None
+                        if finished:
+                            print(f"[monitor] rescale ({inflight['reason']}) complete "
+                                  f"within {waited:.0f}s of the request")
+                        elif waited > rescale_timeout:
+                            print(f"[monitor] WARNING: no rescale completion reported "
+                                  f"{waited:.0f}s after the request; no longer waiting")
+                        if finished or waited > rescale_timeout:
+                            if inflight['removed']:
+                                self._start_background(
+                                    self.retire_instances(inflight['removed'], app_info))
+                            inflight = None
 
-            await asyncio.sleep(timeout)
+                    # 2. Interruption notices and rebalance recommendations.
+                    await self.check_interruptions(
+                        self.active_instances, self.interrupted_instances,
+                        track_rebalance=capacity_rebalance)
+                    # 2b. A ready replacement can itself be reclaimed before it
+                    # is admitted.
+                    if self.replacement_instances:
+                        await self.drop_reclaimed_replacements(app_info)
+
+                    # 3. New capacity is prepared in the background.
+                    new_ids = await asyncio.to_thread(self.find_new_fleet_instances, fleet_id)
+                    for instance_id in new_ids:
+                        print(f"[monitor] new fleet instance {instance_id}; preparing it")
+                        self._preparing[instance_id] = asyncio.create_task(
+                            self.prepare_replacement(instance_id, master, app_info,
+                                                     setup_command=setup_command,
+                                                     gpu_enabled=gpu_enabled,
+                                                     push_files=push_files))
+
+                    # 4. Rescale now, or keep deferring.
+                    if inflight is None:
+                        plan = self.plan_rescale(capacity_rebalance, rebalance_timeout)
+                        if plan is not None:
+                            reason, remove, add = plan
+                            print(f"[monitor] rescaling ({reason}): removing {remove}, "
+                                  f"adding {[i['instance_id'] for i in add]}; "
+                                  f"{len(self.active_instances)} instances before")
+                            result = await self.send_signal(master, remove, add,
+                                                            app_info=app_info,
+                                                            gpu_enabled=gpu_enabled)
+                            inflight = {'reason': reason, 'removed': result['removed'],
+                                        'sent_at': time.monotonic()}
+                        else:
+                            members = {i['instance_id'] for i in self.active_instances}
+                            at_risk = [iid for iid in self.rebalance_instances
+                                       if iid in members]
+                            if at_risk:
+                                age = time.monotonic() - self.rebalance_instances[at_risk[0]]
+                                print(f"[monitor] deferring rescale: {len(at_risk)} at-risk, "
+                                      f"{len(self.replacement_instances)} replacement(s) "
+                                      f"ready, {len(self._preparing)} being prepared; "
+                                      f"oldest recommendation {age:.0f}s ago "
+                                      f"(timeout {rebalance_timeout}s)")
+                except Exception as e:
+                    print(f"[monitor] error during monitoring: {e!r}")
+
+                await asyncio.sleep(timeout)
+        finally:
+            for task in list(self._preparing.values()):
+                task.cancel()
+            # Replacements not admitted by now hold newcomers registered with
+            # this run's coordinator. Forget them so that a later run (the
+            # next command of async_run) rediscovers and prepares them afresh.
+            for instance in self.replacement_instances:
+                self.newcomer_spawn_times.pop(instance['instance_id'], None)
+            self.replacement_instances = []
     
     async def async_run(
             self,
@@ -1382,7 +1932,13 @@ class CharmCloudManager:
             efs_filesystem_id=None,
             efs_mount_point='/mnt/efs',
             fleet_id=None,
-            terminate=True
+            terminate=True,
+            capacity_rebalance=True,
+            rebalance_timeout=120,
+            monitor_interval=30,
+            build='reconverse-linux-arm8',
+            env='',
+            push_files=None
     ):
         """
         Create a clustered EC2 fleet with a mix of on-demand and spot instances.
@@ -1402,6 +1958,22 @@ class CharmCloudManager:
             gpu_enabled (bool): If True, use GPU count for target capacity and processing units
             efs_filesystem_id (str): EFS filesystem ID to mount (optional)
             efs_mount_point (str): Mount point for the EFS filesystem (default: /mnt/efs)
+            capacity_rebalance (bool): Replace spot instances proactively on a
+                rebalance recommendation and defer rescaling until the
+                replacements are ready (see monitor_instances). If False,
+                interruptions are handled reactively.
+            rebalance_timeout (int): Seconds after the oldest outstanding
+                rebalance recommendation at which ready replacements are
+                admitted without waiting for the rest (default: 120)
+            monitor_interval (int): Seconds between fleet polls (default: 30)
+            build (str): Charm++ build directory under ~/charm on the image,
+                whose bin/charm_coordinator is started with the job
+                (default: the Reconverse/LCI arm64 build)
+            env (str): Environment assignments for the job and for newcomer
+                processes, e.g. 'LD_LIBRARY_PATH=...' so the ranks find liblci
+            push_files (list): (local path, remote path) pairs copied to every
+                instance, replacements included, before it runs anything;
+                e.g. a charmrun_elastic newer than the image's
         """
         # Create a placement group
         placement_group_name = f"{cluster_name}-pg-cluster"
@@ -1568,92 +2140,121 @@ echo "EFS setup complete at $(date)"
             fleet_type='maintain',
             subnet_ids=subnet_ids,
             gpu_enabled=gpu_enabled,
-            fleet_id=fleet_id
+            fleet_id=fleet_id,
+            capacity_rebalance=capacity_rebalance
         )
 
         time.sleep(10)
 
-        master = await self.write_nodelist_file('/tmp/nodelist', gpu_enabled=gpu_enabled)
-
-        for i, command in enumerate(commands):
-            # Calculate total processing units based on gpu_enabled flag
-            if gpu_enabled:
-                num_pes = sum([i.get('gpus', 0) if i.get('gpus', 0) > 0 else i['vcpus'] for i in self.active_instances])
-            else:
-                num_pes = sum([i['vcpus'] for i in self.active_instances])
-            command = command % {'num_pes': num_pes}
-
-            # Parse app binary, args, and CCS port — needed later for spawning newcomers
-            app_info = self.parse_charmrun_command(command)
-            if app_info['ccs_port'] is None:
-                raise ValueError(
-                    f"Could not find ++server-port in command (needed for newcomer "
-                    f"coordinator address): {command}"
-                )
-            if app_info['app_binary'] is None:
-                raise ValueError(f"Could not find app binary in command: {command}")
-
-            # Run setup_command on all active instances if provided
-            if setup_command:
-                setup_tasks = []
-                for instance in self.active_instances:
-                    setup_tasks.append(
-                        asyncio.create_task(self.run_command(setup_command, instance['public_dns']))
-                    )
-                await asyncio.gather(*setup_tasks)
-
-            # CHARM_COORDINATOR env var lets charmrun_elastic launch the coordinator binary.
-            # CHARM_LAUNCHER=prterun tells charmrun_elastic to use PRRTE's prterun.
-            # PRTE_MCA_* vars: tolerate ranks exiting without MPI_Finalize, ignore
-            # non-zero exit codes (Charm uses 100 for rescale-restart), and disable the
-            # prted heartbeat so PRRTE doesn't tear the job down when vacated ranks go away.
-            # TODO: export CHARM_BUILD from setup_aws.sh and switch this to $CHARM_BUILD/bin/charm_coordinator
-            launch_cmd = (
-                f"CHARM_COORDINATOR=/home/ec2-user/charm/ucx-linux-arm8-openpmix/bin/charm_coordinator "
-                f"CHARM_LAUNCHER=ssh "
-                f"{command}"
-            )
-
-            # run the charmrun command on master node
-            run_task = asyncio.create_task(self.run_command(launch_cmd, master['public_dns'],
-                                                            output_file=f"{output_file}_{i}"))
-            monitor_task = asyncio.create_task(
-                self.monitor_instances(
-                    fleet_id,
-                    app_info=app_info,
-                    setup_command=setup_command,
-                    timeout=30,  # Poll every 30 seconds
-                    gpu_enabled=gpu_enabled
-                )
-            )
-            # Stream the coordinator log from the master back to a local file.
-            # -F follows by name and retries until the file is created.
-            coord_log_task = asyncio.create_task(
-                self.run_command(
-                    "tail -F /dev/shm/charm_coordinator.log",
-                    master['public_dns'],
-                    output_file=f"{output_file}_{i}_coordinator"
-                )
-            )
-
-            # Wait for the first task to complete
-            await run_task
-
-            coord_log_task.cancel()
-            try:
-                await coord_log_task
-            except asyncio.CancelledError:
-                pass
-
-        print(f"Cancelling pending task...")
-        monitor_task.cancel()
+        # Everything after the fleet exists runs under try/finally, so that a
+        # failure part-way (an instance that never accepts SSH, a bad command)
+        # still tears the fleet down when terminate is set.
+        run_task = monitor_task = coord_log_task = None
         try:
-            await monitor_task
-        except asyncio.CancelledError:
-            print("Task was cancelled successfully")
-        
-        if terminate:
-            self.terminate_fleet(fleet_id, terminate_instances=True)
+            # The fleet call returns once instances are 'running', well before
+            # sshd is up; the first remote command would otherwise fail.
+            await asyncio.gather(*(self.wait_for_ssh(instance)
+                                   for instance in self.active_instances))
+            if push_files:
+                await asyncio.gather(*(self.copy_files_to(instance, push_files)
+                                       for instance in self.active_instances))
+            if env:
+                # Newcomers need the same environment as the initial ranks.
+                self.newcomer_env = env
+
+            master = await self.write_nodelist_file('/tmp/nodelist', gpu_enabled=gpu_enabled)
+            coordinator = f"/home/ec2-user/charm/{build}/bin/charm_coordinator"
+
+            for i, command in enumerate(commands):
+                # Calculate total processing units based on gpu_enabled flag
+                num_pes = sum(self._units(inst, gpu_enabled) for inst in self.active_instances)
+                command = command % {'num_pes': num_pes}
+
+                # Parse app binary, args, and CCS port — needed later for spawning newcomers
+                app_info = self.parse_charmrun_command(command)
+                if app_info['ccs_port'] is None:
+                    raise ValueError(
+                        f"Could not find ++server-port in command (needed for newcomer "
+                        f"coordinator address): {command}"
+                    )
+                if app_info['app_binary'] is None:
+                    raise ValueError(f"Could not find app binary in command: {command}")
+
+                # Run setup_command on all active instances if provided
+                if setup_command:
+                    await asyncio.gather(*(self.run_command(setup_command, inst['public_dns'])
+                                           for inst in self.active_instances))
+
+                # charmrun_elastic starts the coordinator (CHARM_COORDINATOR)
+                # alongside the job and launches the ranks over SSH
+                # (CHARM_LAUNCHER=ssh), forwarding LD_LIBRARY_PATH and CHARM_*
+                # from its own environment to every rank. The coordinator logs
+                # outside /dev/shm, which the rescale path wipes.
+                launch_cmd = (
+                    f"{env} CHARM_COORDINATOR={coordinator} "
+                    f"CHARM_COORDINATOR_LOG={self.COORDINATOR_LOG} "
+                    f"CHARM_LAUNCHER=ssh {command}"
+                ).strip()
+
+                # run the charmrun command on master node
+                run_task = asyncio.create_task(self.run_command(launch_cmd, master['public_dns'],
+                                                                output_file=f"{output_file}_{i}"))
+                monitor_task = asyncio.create_task(
+                    self.monitor_instances(
+                        fleet_id,
+                        app_info=app_info,
+                        setup_command=setup_command,
+                        timeout=monitor_interval,
+                        gpu_enabled=gpu_enabled,
+                        capacity_rebalance=capacity_rebalance,
+                        rebalance_timeout=rebalance_timeout,
+                        app_output=f"{output_file}_{i}.out",
+                        push_files=push_files
+                    )
+                )
+                # Stream the coordinator log from the master back to a local file.
+                # -F follows by name and retries until the file is created.
+                coord_log_task = asyncio.create_task(
+                    self.run_command(
+                        f"tail -F {self.COORDINATOR_LOG}",
+                        master['public_dns'],
+                        output_file=f"{output_file}_{i}_coordinator"
+                    )
+                )
+
+                # Wait for the application to finish. Shielded so that a
+                # cancellation (Ctrl-C) reaches the finally block at once:
+                # unshielded, it would first wait for run_task's SSH channel to
+                # unwind, which never happens while the job is hung, and the
+                # fleet would never be terminated.
+                await asyncio.shield(run_task)
+
+                # Stop this command's monitor before the next command starts its
+                # own: two monitors would issue conflicting rescale requests.
+                # The remote tail -F never exits by itself (it would notice the
+                # closed channel only on its next write, and the log has gone
+                # quiet), so stop it rather than wait on it; and bound the wait
+                # for the same reason as in the finally block below.
+                print(f"Cancelling pending task...")
+                await self.run_command(f"pkill -f '[t]ail -F {self.COORDINATOR_LOG}'",
+                                       master['public_dns'])
+                monitor_task.cancel()
+                await asyncio.wait([coord_log_task, monitor_task], timeout=15)
+                for task in (coord_log_task, monitor_task):
+                    task.cancel()
+                run_task = monitor_task = coord_log_task = None
+                print("Task was cancelled successfully")
+        finally:
+            # Bounded: a task stuck on an unresponsive SSH channel must not
+            # keep the fleet from being terminated.
+            pending = [task for task in (run_task, coord_log_task, monitor_task)
+                       if task is not None and not task.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.wait(pending, timeout=15)
+            if terminate:
+                self.terminate_fleet(fleet_id, terminate_instances=True)
 
     def run(
             self,
@@ -1673,7 +2274,13 @@ echo "EFS setup complete at $(date)"
             efs_filesystem_id=None,
             efs_mount_point='/mnt/efs',
             fleet_id=None,
-            terminate=True
+            terminate=True,
+            capacity_rebalance=True,
+            rebalance_timeout=120,
+            monitor_interval=30,
+            build='reconverse-linux-arm8',
+            env='',
+            push_files=None
     ):
         asyncio.run(self.async_run(
             ami_id=ami_id,
@@ -1692,7 +2299,13 @@ echo "EFS setup complete at $(date)"
             efs_filesystem_id=efs_filesystem_id,
             efs_mount_point=efs_mount_point,
             fleet_id=fleet_id,
-            terminate=terminate
+            terminate=terminate,
+            capacity_rebalance=capacity_rebalance,
+            rebalance_timeout=rebalance_timeout,
+            monitor_interval=monitor_interval,
+            build=build,
+            env=env,
+            push_files=push_files
         ))
 
     def terminate_fleet(self, fleet_id, terminate_instances=True):
