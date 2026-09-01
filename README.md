@@ -22,13 +22,12 @@ figures in the paper were produced with:
 
 | Component | Repository | Branch | Commit |
 | --- | --- | --- | --- |
-| Charm++ runtime with no-restart rescaling | `https://github.com/charmplusplus/charm` | `shrinkexpand-ucx-copy` | `534753f1b` |
+| Charm++ runtime with no-restart rescaling | `https://github.com/charmplusplus/charm` | `canopie26` | `9caf9975e` |
 | Spot interruption injector (AWS FIS wrapper) | `https://github.com/aws/amazon-ec2-spot-interrupter` | `main` | vendored at run time |
 
-Both machine images described below were built from that commit. Rebuild the
-runtime from this exact revision before reproducing any measurement; the
-rescaling path is under active development and later revisions change stage
-timings.
+Rebuild the runtime from this revision before reproducing any measurement:
+the rescaling path is under active development, and later revisions change
+the stage timings the breakdown reports.
 
 ## Prerequisites
 
