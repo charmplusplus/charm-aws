@@ -1,0 +1,18 @@
+# Nested checkouts: the runtime and the interruption injector are separate
+# repositories, pinned by commit in README.md rather than vendored here.
+/charm/
+/ec2-spot-interrupter-cli/
+
+# Python
+__pycache__/
+*.pyc
+
+# Captured application, coordinator, and provisioning output
+*.out
+*.err
+*.log
+testout.txt
+
+# Scratch directories from debugging runs
+/old_breakdown/
+/stale_binary_run/
