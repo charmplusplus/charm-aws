@@ -15,6 +15,29 @@ rebalancing policy of the ASHES '26 paper (Sec. III-C2), retained in CANOPIE '26
 (Sec. V-B): replace at-risk spot instances before they are reclaimed, and fold
 the replacements in with a single combined rescale.
 
+## Running on recharm (branch `recharm`)
+
+This branch drives Charm++'s `recharm` line instead of `paw-atm26-shrinkexpand`
+(charmplusplus/charm#4653, charmplusplus/reconverse#437). The fleet handling
+and the policy (`plan_rescale`) are unchanged. What differs:
+
+| | `no-restart` | here |
+|---|---|---|
+| Starting the job | `charmrun_elastic`, `charmrun_ssh` | `launch_command`: the build's `charm_coordinator` and `sshrun`. The first word of a command is ignored, so old commands still work |
+| Token | none | a random `CHARM_COORDINATOR_TOKEN` per job, given to the coordinator and all processes |
+| Newcomers | `+newcomer +coordinator A +restart /dev/shm` | `+pe 1 +rescalable +coordinator A +newcomer` |
+| A request | `client host port <old PEs> <n> <PEs...> <n joining>`, no reply | `client host port rescale <target> <keep, e.g. 1101> <timeout>`, and the job replies when it is done |
+| Completion | the line `Rescale timing (PE 0)` in the output | the reply; the monitor goes on watching while it waits |
+| Membership (`active_instances`) | updated when the request is sent | updated when the reply is `CARRIED_OUT` |
+| Fewer newcomers than asked for | the job takes those that are there | the job refuses; if the request also removes PEs, one that only removes them follows |
+
+On the image, build LCI, Reconverse and Charm++ from the branches of those two
+pull requests with `--enable-shrinkexpand`; Reconverse fetches the right LCI.
+`env` must contain `LCI_ATTR_BACKEND=ofi`. The image sections and the timing
+harness (`run_breakdown.py`) below still describe `paw-atm26-shrinkexpand`.
+
+`test_local.py` runs the monitor against a real job on one machine without AWS.
+
 ## Contents
 
 | File | What it is |

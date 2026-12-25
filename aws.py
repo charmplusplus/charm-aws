@@ -2,6 +2,7 @@ import boto3
 import base64
 import os
 import re
+import secrets
 import shlex
 import time
 import paramiko
@@ -51,7 +52,6 @@ class CharmCloudManager:
         self._last_newcomer_spawn = 0.0
         self._preparing = {}      # instance_id -> preparation task
         self._background = set()  # references to fire-and-forget tasks
-        self._output_pos = {}     # application output path -> bytes scanned
         self._spawn_lock = None
         self._spawn_lock_loop = None
 
@@ -1051,8 +1051,10 @@ class CharmCloudManager:
                 f"========================"
             )
 
-        escaped_content = nodelist_str.replace("'", "'\\''")
-        command = f"echo '{escaped_content}' > {filename}"
+        # sshrun starts process r on the host in line r: a line per PE.
+        hosts = ''.join(f"{i['private_dns']}\n" * self._units(i, gpu_enabled)
+                        for i in self.active_instances)
+        command = f"printf %s {shlex.quote(hosts)} > {filename}"
 
         await self.run_command(command, master['public_dns'])
         return master
@@ -1182,8 +1184,7 @@ class CharmCloudManager:
                 fout.close()
                 ferr.close()
 
-    # Where the coordinator logs on the master: not /dev/shm, which the
-    # rescale path wipes.
+    # Where the coordinator logs on the master.
     COORDINATOR_LOG = '/tmp/charm_coordinator.log'
 
     async def wait_for_ssh(self, instance, timeout=600):
@@ -1405,8 +1406,9 @@ class CharmCloudManager:
     
     def parse_charmrun_command(self, command):
         """
-        Parse a charmrun_elastic command and extract the app binary, app args, and CCS port.
-        Strips charmrun-specific flags (+p, ++nodelist, ++server, ++server-port) so the
+        Parse a command and extract the app binary, app args, and CCS port. The
+        first word (a launcher's name) is ignored: launch_command starts the job.
+        Strips the flags +p, ++nodelist, ++server and ++server-port so the
         remaining app args can be reused when spawning newcomer processes.
 
         Returns a dict with keys: app_binary, app_args (list), ccs_port (int or None).
@@ -1519,15 +1521,16 @@ class CharmCloudManager:
         app_binary = app_info['app_binary']
         app_args_str = ' '.join(app_info['app_args'])
         workdir = os.path.dirname(app_binary) or '.'
+        # A newcomer is a job of one PE until it is admitted.
         # Same env as the main ranks (e.g. UCX transport overrides); output to
         # a per-host file so a newcomer that dies at startup leaves evidence
         # (async capture of a fire-and-forget task loses it otherwise).
         newcomer_env = getattr(self, 'newcomer_env', '')
         newcomer_cmd = (
             f"cd {workdir} && "
-            f"{newcomer_env} {app_binary} +newcomer "
-            f"+coordinator {coordinator_addr} "
-            f"+restart /dev/shm {app_args_str} "
+            f"CHARM_COORDINATOR_TOKEN={app_info['token']} "
+            f"{newcomer_env} {app_binary} {app_args_str} "
+            f"+pe 1 +rescalable +coordinator {coordinator_addr} +newcomer "
             f">> /tmp/charm_newcomer.log 2>&1"
         ).replace('  ', ' ')
 
@@ -1549,74 +1552,116 @@ class CharmCloudManager:
                 self.newcomer_spawn_times[instance_id] = self._last_newcomer_spawn
                 print(f"Spawned {num_new_pes} newcomer process(es) on {instance_id}")
 
+    def launch_command(self, app_info, num_pes, master_ip, build_dir, nodelist, env=''):
+        """
+        The shell command, for the master, that starts the coordinator and the
+        job, waits for the job and stops the coordinator. It sets
+        app_info['token'], which the newcomers of this job need too.
+        """
+        app_info['token'] = secrets.token_hex(16)
+        port = 40000 + app_info['ccs_port']
+        app = app_info['app_binary']
+        forward = ' '.join(f"-x {shlex.quote(v)}" for v in shlex.split(env))
+        return (
+            f"cd {os.path.dirname(app) or '.'} && "
+            f"export CHARM_COORDINATOR_TOKEN={app_info['token']} && "
+            f"{{ {build_dir}/bin/charm_coordinator --port {port} "
+            f"--initial-size {num_pes} --verbose > {self.COORDINATOR_LOG} 2>&1 & "
+            f"coord=$!; "
+            f"{build_dir}/bin/sshrun -n {num_pes} -H {nodelist} {forward} "
+            f"{app} {' '.join(app_info['app_args'])} +pe {num_pes} +rescalable "
+            f"+coordinator {master_ip}:{port} "
+            f"++server ++server-port {app_info['ccs_port']}; "
+            f"status=$?; kill $coord; exit $status; }}")
+
+    RESCALE_REPLY_RE = re.compile(
+        r'^client: rescale: ((?:CARRIED_OUT|SUPERSEDED|REFUSED).*)$', re.M)
+
+    async def request_rescale(self, master, app_info, target, keep, timeout):
+        """
+        Send one request to the job and wait for its reply, which comes when
+        the request has been carried out or refused.
+
+        Returns:
+            str: the reply, or what went wrong. It starts with CARRIED_OUT if
+            the rescale was done.
+        """
+        client = getattr(self, 'client_path',
+                         "/home/ec2-user/charm/examples/charm++/shrink_expand/client")
+        result = await self.run_command(
+            f"{client} {master['private_ip']} {app_info['ccs_port']} "
+            f"rescale {target} {keep} {timeout}",
+            master['public_dns'], capture_output=True)
+        reply = self.RESCALE_REPLY_RE.search(result['stdout'])
+        if reply:
+            return reply.group(1)
+        return f"no reply: {(result['stdout'] + result['stderr']).strip()}"
+
     async def send_signal(self, master, interrupted_instances, new_instances, app_info,
-                          gpu_enabled=False):
+                          gpu_enabled=False, timeout=600):
         """
         Request one rescaling operation that removes the PEs of
         `interrupted_instances` (instance IDs) and admits `new_instances`
-        (instance records) in a single coordinator COMMIT. Newcomer processes
-        are spawned on any of new_instances that do not have them yet.
+        (instance records). Newcomer processes are spawned on any of
+        new_instances that do not have them yet.
 
-        The request is asynchronous: the runtime applies it at its next load
-        balancing step. active_instances is updated to the post-rescale
-        membership immediately.
+        The runtime applies the request at a later load balancing step. This
+        returns once it has replied, after at most `timeout` seconds, and
+        updates active_instances only if the rescale was carried out. If a
+        request that removes and adds is refused, one that only removes
+        follows, since the instances to remove may be about to disappear.
 
         Returns:
             dict: {'removed': [records of the removed instances],
-                   'added': [records of the added instances]}
+                   'added': [records of the added instances],
+                   'reply': the last reply}
         """
-        # Default is the client on the Reconverse/LCI images, built in the
-        # source example directory; callers using another layout set
-        # mgr.client_path.
-        client = getattr(self, 'client_path',
-                         "/home/ec2-user/charm/examples/charm++/shrink_expand/client")
-
         # Never send a kill request for the master (owns PE 0)
         master_id = self.active_instances[0]['instance_id']
         if master_id in interrupted_instances:
             interrupted_instances = [iid for iid in interrupted_instances if iid != master_id]
 
-        killed_pes = self.find_killed_pes(interrupted_instances, gpu_enabled=gpu_enabled)
-
-        # Total processing units before any rescale (what client expects as <old_npes>)
+        killed_pes = set(self.find_killed_pes(interrupted_instances, gpu_enabled=gpu_enabled))
         total_active_units = sum(self._units(i, gpu_enabled) for i in self.active_instances)
-        total_new_units = sum(self._units(i, gpu_enabled) for i in new_instances)
-
-        ccs_port = app_info['ccs_port']
+        keep = ''.join('0' if pe in killed_pes else '1' for pe in range(total_active_units))
 
         if new_instances:
             await self.spawn_newcomers(master, new_instances, app_info,
                                        gpu_enabled=gpu_enabled)
-            # The COMMIT admits only newcomers that have registered by then.
+            # A request is refused unless enough newcomers have registered.
             # Ones pre-spawned by the monitor registered long ago; ones spawned
             # just now need a moment.
-            # TODO: replace fixed wait with a real readiness check (e.g. poll the
-            # coordinator's pending queue)
             latest = max(self.newcomer_spawn_times[i['instance_id']] for i in new_instances)
             delay = latest + self.newcomer_register_wait - time.monotonic()
             if delay > 0:
                 print(f"Waiting {delay:.1f}s for newcomers to register...")
                 await asyncio.sleep(delay)
 
-        rescale_command = (
-            f"{client} {master['private_ip']} {ccs_port} {total_active_units} "
-            f"{len(killed_pes)} {' '.join(map(str, killed_pes))} "
-            f"{total_new_units}"
-        )
-        await self.run_command(rescale_command, master['public_dns'])
+        attempts = [list(new_instances)]
+        if killed_pes and new_instances:
+            attempts.append([])
+        for added in attempts:
+            target = (total_active_units - len(killed_pes)
+                      + sum(self._units(i, gpu_enabled) for i in added))
+            reply = await self.request_rescale(master, app_info, target, keep, timeout)
+            print(f"Rescale from {total_active_units} to {target} PEs: {reply}")
+            if not reply.startswith('REFUSED'):
+                break
+        if not reply.startswith('CARRIED_OUT'):
+            return {'removed': [], 'added': [], 'reply': reply}
 
         removed_ids = set(interrupted_instances)
         removed = [i for i in self.active_instances if i['instance_id'] in removed_ids]
         self.active_instances = (
             [i for i in self.active_instances if i['instance_id'] not in removed_ids]
-            + list(new_instances))
+            + added)
 
         for instance in removed:
             self.rebalance_instances.pop(instance['instance_id'], None)
             self.retired_instances.add(instance['instance_id'])
         self.interrupted_instances = [
             iid for iid in self.interrupted_instances if iid not in removed_ids]
-        added_ids = {i['instance_id'] for i in new_instances}
+        added_ids = {i['instance_id'] for i in added}
         for instance_id in added_ids:
             # Admitted: a later re-add of the same instance needs new processes.
             self.newcomer_spawn_times.pop(instance_id, None)
@@ -1624,15 +1669,7 @@ class CharmCloudManager:
         self.replacement_instances = [
             i for i in self.replacement_instances if i['instance_id'] not in added_ids]
 
-        # # Recalculate and print updated cost
-        # if len(new_instances) > 0:
-        #     total_cost_per_hour = self.calculate_fleet_cost(self.active_instances)
-        #     print(f"\n💰 Updated Fleet Cost After Replacement:")
-        #     print(f"Total cost per hour: ${total_cost_per_hour:.4f}")
-        #     print(f"Active instances: {len(self.active_instances)}")
-        #     print(f"Total vCPUs: {sum([i['vcpus'] for i in self.active_instances])}")
-
-        return {'removed': removed, 'added': list(new_instances)}
+        return {'removed': removed, 'added': added, 'reply': reply}
 
     def plan_rescale(self, capacity_rebalance=True, rebalance_timeout=120, now=None):
         """
@@ -1683,37 +1720,6 @@ class CharmCloudManager:
 
         spare = max(0, len(ready) - len(interrupted))
         return reason, interrupted + at_risk[:spare], ready
-
-    # Printed by PE 0 after every rescale, once the application has resumed,
-    # on every machine layer (ckcheckpoint.C).
-    RESCALE_DONE_RE = re.compile(r'Rescale timing \(PE 0\)')
-    # Printed by PE 0 (UCX) when a COMMIT admits fewer newcomers than requested.
-    NEWCOMER_SHORTFALL_RE = re.compile(
-        r'coordinator: requested \d+ newcomers, only \d+ available')
-
-    def scan_rescale_progress(self, path):
-        """
-        Scan the application output appended to `path` since the last call.
-
-        Returns:
-            tuple: (number of rescales completed, [lines worth a warning])
-        """
-        pos = self._output_pos.get(path, 0)
-        try:
-            with open(path, 'rb') as f:
-                f.seek(pos)
-                data = f.read()
-        except FileNotFoundError:
-            return 0, []
-        end = data.rfind(b'\n') + 1  # leave a partial last line for next time
-        self._output_pos[path] = pos + end
-        completed, warnings = 0, []
-        for line in data[:end].decode(errors='replace').splitlines():
-            if self.RESCALE_DONE_RE.search(line):
-                completed += 1
-            elif self.NEWCOMER_SHORTFALL_RE.search(line):
-                warnings.append(line.strip())
-        return completed, warnings
 
     @staticmethod
     def _app_process_pattern(app_info):
@@ -1804,7 +1810,7 @@ class CharmCloudManager:
 
     async def monitor_instances(self, fleet_id, app_info, timeout=10, setup_command=None,
                                  gpu_enabled=False, capacity_rebalance=False,
-                                 rebalance_timeout=120, app_output=None,
+                                 rebalance_timeout=120,
                                  rescale_timeout=600, push_files=None):
         """
         Watch the fleet every `timeout` seconds and rescale the application in
@@ -1822,48 +1828,36 @@ class CharmCloudManager:
         replacements is deferred per plan_rescale, so that a batch of
         replacements costs one combined rescaling operation.
 
-        At most one rescale request is outstanding. The runtime applies a
-        request at its next load balancing step and reads it against the PE
-        numbering current at that point, so the next request waits until PE 0
-        reports the previous one complete in `app_output` (the captured
-        application output), for at most rescale_timeout seconds. Vacated
-        instances are terminated once the application has exited on them.
+        At most one rescale request is outstanding, because a request names PEs
+        by their numbers at that time. It runs in the background until the job
+        has replied, for at most rescale_timeout seconds, while the monitor
+        goes on watching for notices. Vacated instances are terminated once
+        the application has exited on them.
         """
         master = self.active_instances[0]
         inflight = None
-        if app_output is None:
-            print("[monitor] WARNING: no application output to follow; rescale "
-                  "requests will not wait for the previous one to complete")
         try:
             while True:
                 try:
-                    # 1. Has the outstanding request been applied?
-                    completed, warnings = (self.scan_rescale_progress(app_output)
-                                           if app_output else (0, []))
-                    for line in warnings:
-                        print(f"[monitor] WARNING: {line}")
-                    if inflight is not None:
+                    # 1. Has the job replied to the outstanding request?
+                    if inflight is not None and inflight['task'].done():
+                        task, reason = inflight['task'], inflight['reason']
                         waited = time.monotonic() - inflight['sent_at']
-                        finished = completed > 0 or app_output is None
-                        if finished:
-                            print(f"[monitor] rescale ({inflight['reason']}) complete "
-                                  f"within {waited:.0f}s of the request")
-                        elif waited > rescale_timeout:
-                            print(f"[monitor] WARNING: no rescale completion reported "
-                                  f"{waited:.0f}s after the request; no longer waiting")
-                        if finished or waited > rescale_timeout:
-                            if inflight['removed']:
-                                self._start_background(
-                                    self.retire_instances(inflight['removed'], app_info))
-                            inflight = None
+                        inflight = None
+                        result = task.result()
+                        print(f"[monitor] rescale ({reason}): {result['reply']} "
+                              f"(after {waited:.0f}s)")
+                        if result['removed']:
+                            self._start_background(
+                                self.retire_instances(result['removed'], app_info))
 
                     # 2. Interruption notices and rebalance recommendations.
                     await self.check_interruptions(
                         self.active_instances, self.interrupted_instances,
                         track_rebalance=capacity_rebalance)
                     # 2b. A ready replacement can itself be reclaimed before it
-                    # is admitted.
-                    if self.replacement_instances:
+                    # is admitted. The request in flight may name them all.
+                    if self.replacement_instances and inflight is None:
                         await self.drop_reclaimed_replacements(app_info)
 
                     # 3. New capacity is prepared in the background.
@@ -1884,11 +1878,13 @@ class CharmCloudManager:
                             print(f"[monitor] rescaling ({reason}): removing {remove}, "
                                   f"adding {[i['instance_id'] for i in add]}; "
                                   f"{len(self.active_instances)} instances before")
-                            result = await self.send_signal(master, remove, add,
-                                                            app_info=app_info,
-                                                            gpu_enabled=gpu_enabled)
-                            inflight = {'reason': reason, 'removed': result['removed'],
-                                        'sent_at': time.monotonic()}
+                            inflight = {
+                                'reason': reason, 'sent_at': time.monotonic(),
+                                'task': self._start_background(
+                                    self.send_signal(master, remove, add,
+                                                     app_info=app_info,
+                                                     gpu_enabled=gpu_enabled,
+                                                     timeout=rescale_timeout))}
                         else:
                             members = {i['instance_id'] for i in self.active_instances}
                             at_risk = [iid for iid in self.rebalance_instances
@@ -1907,6 +1903,8 @@ class CharmCloudManager:
         finally:
             for task in list(self._preparing.values()):
                 task.cancel()
+            if inflight is not None:
+                inflight['task'].cancel()
             # Replacements not admitted by now hold newcomers registered with
             # this run's coordinator. Forget them so that a later run (the
             # next command of async_run) rediscovers and prepares them afresh.
@@ -1967,13 +1965,13 @@ class CharmCloudManager:
                 admitted without waiting for the rest (default: 120)
             monitor_interval (int): Seconds between fleet polls (default: 30)
             build (str): Charm++ build directory under ~/charm on the image,
-                whose bin/charm_coordinator is started with the job
+                whose bin/charm_coordinator and bin/sshrun start the job
                 (default: the Reconverse/LCI arm64 build)
             env (str): Environment assignments for the job and for newcomer
                 processes, e.g. 'LD_LIBRARY_PATH=...' so the ranks find liblci
             push_files (list): (local path, remote path) pairs copied to every
                 instance, replacements included, before it runs anything;
-                e.g. a charmrun_elastic newer than the image's
+                e.g. an application newer than the image's
         """
         # Create a placement group
         placement_group_name = f"{cluster_name}-pg-cluster"
@@ -2163,7 +2161,11 @@ echo "EFS setup complete at $(date)"
                 self.newcomer_env = env
 
             master = await self.write_nodelist_file('/tmp/nodelist', gpu_enabled=gpu_enabled)
-            coordinator = f"/home/ec2-user/charm/{build}/bin/charm_coordinator"
+            # sshrun and the ranks accept the hosts' keys without asking.
+            await self.run_command(
+                "grep -qs StrictHostKeyChecking ~/.ssh/config || "
+                "{ printf 'Host *\\n  StrictHostKeyChecking no\\n' >> ~/.ssh/config; "
+                "chmod 600 ~/.ssh/config; }", master['public_dns'])
 
             for i, command in enumerate(commands):
                 # Calculate total processing units based on gpu_enabled flag
@@ -2185,18 +2187,11 @@ echo "EFS setup complete at $(date)"
                     await asyncio.gather(*(self.run_command(setup_command, inst['public_dns'])
                                            for inst in self.active_instances))
 
-                # charmrun_elastic starts the coordinator (CHARM_COORDINATOR)
-                # alongside the job and launches the ranks over SSH
-                # (CHARM_LAUNCHER=ssh), forwarding LD_LIBRARY_PATH and CHARM_*
-                # from its own environment to every rank. The coordinator logs
-                # outside /dev/shm, which the rescale path wipes.
-                launch_cmd = (
-                    f"{env} CHARM_COORDINATOR={coordinator} "
-                    f"CHARM_COORDINATOR_LOG={self.COORDINATOR_LOG} "
-                    f"CHARM_LAUNCHER=ssh {command}"
-                ).strip()
+                launch_cmd = self.launch_command(
+                    app_info, num_pes, master['private_ip'],
+                    f"/home/ec2-user/charm/{build}", '/tmp/nodelist', env)
 
-                # run the charmrun command on master node
+                # run it on the master node
                 run_task = asyncio.create_task(self.run_command(launch_cmd, master['public_dns'],
                                                                 output_file=f"{output_file}_{i}"))
                 monitor_task = asyncio.create_task(
@@ -2208,7 +2203,6 @@ echo "EFS setup complete at $(date)"
                         gpu_enabled=gpu_enabled,
                         capacity_rebalance=capacity_rebalance,
                         rebalance_timeout=rebalance_timeout,
-                        app_output=f"{output_file}_{i}.out",
                         push_files=push_files
                     )
                 )
