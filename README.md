@@ -36,6 +36,11 @@ pull requests with `--enable-shrinkexpand`; Reconverse fetches the right LCI.
 `env` must contain `LCI_ATTR_BACKEND=ofi`. The image sections and the timing
 harness (`run_breakdown.py`) below still describe `paw-atm26-shrinkexpand`.
 
+Two new `run()` parameters: `tags` are put on every resource created, and after
+`max_hours` EC2 deletes the fleet and its instances even if the driver has died.
+The instance profile `charm-instance-profile2` is no longer created, since
+nothing on the instances uses AWS credentials.
+
 `test_local.py` runs the monitor against a real job on one machine without AWS.
 
 ## Contents

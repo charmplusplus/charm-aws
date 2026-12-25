@@ -10,7 +10,7 @@ import sys
 import asyncio
 import asyncssh
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 
 class CharmCloudManager:
@@ -50,10 +50,22 @@ class CharmCloudManager:
         # or being vacated (retire_instances).
         self.instance_poll_interval = 5
         self._last_newcomer_spawn = 0.0
+        # Set by async_run: tags for every resource created, and the hours
+        # after which EC2 deletes the fleet and its instances by itself.
+        self.tags = {}
+        self.max_hours = None
         self._preparing = {}      # instance_id -> preparation task
         self._background = set()  # references to fire-and-forget tasks
         self._spawn_lock = None
         self._spawn_lock_loop = None
+
+    def _tag_specs(self, *resource_types):
+        """The TagSpecifications argument that puts self.tags on new resources."""
+        if not self.tags:
+            return {}
+        tags = [{'Key': k, 'Value': v} for k, v in self.tags.items()]
+        return {'TagSpecifications': [{'ResourceType': t, 'Tags': tags}
+                                      for t in resource_types]}
 
     def create_placement_group(self, group_name, strategy='cluster'):
         """
@@ -71,7 +83,8 @@ class CharmCloudManager:
         try:
             ec2_client.create_placement_group(
                 GroupName=group_name,
-                Strategy=strategy
+                Strategy=strategy,
+                **self._tag_specs('placement-group')
             )
             print(f"Created placement group: {group_name} with strategy: {strategy}")
             return group_name
@@ -156,43 +169,28 @@ class CharmCloudManager:
                 launch_template_data['IamInstanceProfile'] = {
                     'Name': iam_instance_profile
                 }
-        else:
-            # Create instance profile
-            iam_client = boto3.client('iam', region_name=self.region_name)
-            try:
-                instance_profile = iam_client.create_instance_profile(
-                    InstanceProfileName='charm-instance-profile2'
-                )
 
-                # Attach role to instance profile
-                iam_client.add_role_to_instance_profile(
-                    InstanceProfileName='charm-instance-profile2',
-                    RoleName='ec2-hpc'  # Use your existing role name
-                )
-
-                launch_template_data['IamInstanceProfile'] = {
-                    'Name': 'charm-instance-profile2'
-                }
-            except:
-                print("Instance profile already exists or role is already attached")
-
-        
         if network_interfaces:
             launch_template_data['NetworkInterfaces'] = network_interfaces
         
         if tags:
             launch_template_data['TagSpecifications'] = [
                 {
-                    'ResourceType': 'instance',
+                    'ResourceType': resource_type,
                     'Tags': tags
                 }
+                for resource_type in ('instance', 'volume')
             ]
+
+        if self.max_hours:
+            launch_template_data['InstanceInitiatedShutdownBehavior'] = 'terminate'
         
         try:
             response = ec2_client.create_launch_template(
                 LaunchTemplateName=template_name,
                 VersionDescription='Initial version',
-                LaunchTemplateData=launch_template_data
+                LaunchTemplateData=launch_template_data,
+                **self._tag_specs('launch-template')
             )
             
             template_id = response['LaunchTemplate']['LaunchTemplateId']
@@ -213,7 +211,8 @@ class CharmCloudManager:
                     response = ec2_client.create_launch_template(
                         LaunchTemplateName=template_name,
                         VersionDescription='Initial version',
-                        LaunchTemplateData=launch_template_data
+                        LaunchTemplateData=launch_template_data,
+                        **self._tag_specs('launch-template')
                     )
                     
                     template_id = response['LaunchTemplate']['LaunchTemplateId']
@@ -439,8 +438,13 @@ class CharmCloudManager:
                 # Set default to on-demand to prioritize on-demand allocation
                 'DefaultTargetCapacityType': 'spot',
             },
-            'Type': fleet_type
+            'Type': fleet_type,
+            **self._tag_specs('fleet')
         }
+        if self.max_hours:
+            fleet_specs['ValidUntil'] = (datetime.now(timezone.utc)
+                                         + timedelta(hours=self.max_hours))
+            fleet_specs['TerminateInstancesWithExpiration'] = True
         
         # Add spot options
         if spot_count > 0:
@@ -1936,7 +1940,9 @@ class CharmCloudManager:
             monitor_interval=30,
             build='reconverse-linux-arm8',
             env='',
-            push_files=None
+            push_files=None,
+            tags=None,
+            max_hours=None
     ):
         """
         Create a clustered EC2 fleet with a mix of on-demand and spot instances.
@@ -1972,7 +1978,13 @@ class CharmCloudManager:
             push_files (list): (local path, remote path) pairs copied to every
                 instance, replacements included, before it runs anything;
                 e.g. an application newer than the image's
+            tags (dict): Tags put on every resource created
+            max_hours (float): EC2 deletes the fleet and its instances after
+                this time, even if this program has died
         """
+        self.tags = dict(tags or {})
+        self.max_hours = max_hours
+
         # Create a placement group
         placement_group_name = f"{cluster_name}-pg-cluster"
         self.create_placement_group(placement_group_name, strategy='cluster')
@@ -2090,6 +2102,9 @@ echo "EFS setup complete at $(date)"
 
 {user_data if user_data else "# No additional user data"}
 """
+        if self.max_hours:
+            # Ten minutes after the fleet expires, in case that fails.
+            combined_user_data += f"shutdown -h +{int(self.max_hours * 60) + 10}\n"
         
         # Create a launch template with the placement group
         efa_network_interface = {
@@ -2124,7 +2139,7 @@ echo "EFS setup complete at $(date)"
                     'Key': 'Cluster',
                     'Value': cluster_name
                 }
-            ],
+            ] + [{'Key': k, 'Value': v} for k, v in self.tags.items()],
             #network_interfaces=[efa_network_interface]
         )
         
@@ -2274,7 +2289,9 @@ echo "EFS setup complete at $(date)"
             monitor_interval=30,
             build='reconverse-linux-arm8',
             env='',
-            push_files=None
+            push_files=None,
+            tags=None,
+            max_hours=None
     ):
         asyncio.run(self.async_run(
             ami_id=ami_id,
@@ -2299,7 +2316,9 @@ echo "EFS setup complete at $(date)"
             monitor_interval=monitor_interval,
             build=build,
             env=env,
-            push_files=push_files
+            push_files=push_files,
+            tags=tags,
+            max_hours=max_hours
         ))
 
     def terminate_fleet(self, fleet_id, terminate_instances=True):
