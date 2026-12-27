@@ -1850,7 +1850,8 @@ class CharmCloudManager:
         At most one rescale request is outstanding, because a request names PEs
         by their numbers at that time. It runs in the background until the job
         has replied, for at most rescale_timeout seconds, while the monitor
-        goes on watching for notices. Vacated instances are terminated once
+        goes on watching for notices; a notice withdraws a request that it
+        did not cause. Vacated instances are terminated once
         the application has exited on them.
         """
         master = self.active_instances[0]
@@ -1889,6 +1890,20 @@ class CharmCloudManager:
                                                      gpu_enabled=gpu_enabled,
                                                      push_files=push_files))
 
+                    # 3b. A notice must not wait for a request with no time
+                    # limit. A request that changes nothing takes its place, and
+                    # its reply then tells how the PEs are numbered. If it has
+                    # been carried out meanwhile, this one is harmless.
+                    members = {i['instance_id'] for i in self.active_instances}
+                    if (inflight is not None and not inflight['withdrawn']
+                            and inflight['reason'] != 'interruption notice'
+                            and members.intersection(self.interrupted_instances)):
+                        inflight['withdrawn'] = True
+                        print("[monitor] interruption notice: withdrawing the request in flight")
+                        pes = sum(self._units(i, gpu_enabled) for i in self.active_instances)
+                        self._start_background(self.request_rescale(
+                            master, app_info, pes, '1' * pes, rescale_timeout))
+
                     # 4. Rescale now, or keep deferring.
                     if inflight is None and not self.lost_instances:
                         plan = self.plan_rescale(capacity_rebalance, rebalance_timeout)
@@ -1899,6 +1914,7 @@ class CharmCloudManager:
                                   f"{len(self.active_instances)} instances before")
                             inflight = {
                                 'reason': reason, 'sent_at': time.monotonic(),
+                                'withdrawn': False,
                                 'task': self._start_background(
                                     self.send_signal(master, remove, add,
                                                      app_info=app_info,
@@ -1908,7 +1924,6 @@ class CharmCloudManager:
                                                      if reason == 'interruption notice'
                                                      else 0))}
                         else:
-                            members = {i['instance_id'] for i in self.active_instances}
                             at_risk = [iid for iid in self.rebalance_instances
                                        if iid in members]
                             if at_risk:

@@ -176,35 +176,49 @@ async def main():
     tail = job_output().splitlines()[-1]
     if status != 0:
         raise SystemExit(f'test_local: FAILED: the job exited with {status}: {tail}')
-    await restart()
+    await restart(PORT + 1, 'late')
+    await restart(PORT + 2, 'early')
     print(f'test_local: PASSED ({tail})')
 
 
-async def restart():
-    """No load balancing step runs (-hold 99), so the notice's request expires."""
+async def restart(port, replacement):
+    """
+    No load balancing step runs (-hold 99), so the notice's request expires. The
+    new instance is there after the notice (late), or before it (early): then a
+    request to add it is waiting when the notice comes.
+    """
     mgr = LocalManager()
-    mgr.COORDINATOR_LOG = f'{work}/coordinator2.log'
-    port = PORT + 1
+    mgr.COORDINATOR_LOG = f'{work}/coordinator-{replacement}.log'
+    output, ckpt = f'run_{replacement}', f'{work}/ckpt-{replacement}'
     time.sleep = lambda seconds: None  # async_run waits for EC2 with it
     run = asyncio.create_task(mgr.async_run(
         'ami', ['local'], 'c', [
-            f'charmrun_elastic +p%(num_pes)d {example}/server -hold 99 -ckpt {work}/ckpt '
+            f'charmrun_elastic +p%(num_pes)d {example}/server -hold 99 -ckpt {ckpt} '
             f'+balancer GreedyRefineCentralLB ++nodelist x ++server ++server-port {port}'],
-        subnet_ids=['x'], output_file=f'{work}/run', env='LCI_ATTR_BACKEND=ofi',
+        subnet_ids=['x'], output_file=f'{work}/{output}', env='LCI_ATTR_BACKEND=ofi',
         build='local', monitor_interval=0.2, interruption_give_up=4,
-        restart_args=f'+restart {work}/ckpt +balancer GreedyRefineCentralLB'))
+        restart_args=f'+restart {ckpt} +balancer GreedyRefineCentralLB'))
     try:
-        await until('the second job runs', lambda: 'server: ready, 3 PEs' in job_output('run_0'))
-        mgr.notices.add('b')
-        # Its replacement waits to join the first run when that ends.
-        await until('the request is sent', lambda: mgr.sent == 1)
-        mgr.fleet['f'] = instance('f', 1)
-        await until('the replacement waits', lambda: mgr.replacement_instances)
+        await until('the second job runs', lambda: 'server: ready, 3 PEs' in job_output(f'{output}_0'))
+        if replacement == 'early':
+            mgr.fleet['f'] = instance('f', 1)
+            await until('a request to add an instance waits', lambda: mgr.sent == 1)
+            mgr.notices.add('b')
+        else:
+            mgr.notices.add('b')
+            # Its replacement waits to join the first run when that ends.
+            await until('the request is sent', lambda: mgr.sent == 1)
+            mgr.fleet['f'] = instance('f', 1)
+            await until('the replacement waits', lambda: mgr.replacement_instances)
         await until('a notice that cannot be obeyed leads to a checkpoint',
-                    lambda: 'server: checkpoint written' in job_output('run_0'))
+                    lambda: 'server: checkpoint written' in job_output(f'{output}_0'))
         await until('the job restarts without the instance',
-                    lambda: 'server: ready, 2 PEs' in job_output('run_0_restart'))
-        assert mgr.requests[0] == (2, '110', 'EXPIRED'), mgr.requests
+                    lambda: 'server: ready, 2 PEs' in job_output(f'{output}_0_restart'))
+        if replacement == 'early':
+            assert mgr.requests[0] == (4, '111', 'SUPERSEDED'), mgr.requests
+            assert (3, '110', 'EXPIRED') in mgr.requests, mgr.requests
+        else:
+            assert mgr.requests[0] == (2, '110', 'EXPIRED'), mgr.requests
         assert [i['instance_id'] for i in mgr.active_instances] == ['master', 'a'] or \
             [i['instance_id'] for i in mgr.active_instances] == ['master', 'a', 'f']
         await until('its replacement joins the restarted job',
