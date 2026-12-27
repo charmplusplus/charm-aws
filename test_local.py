@@ -57,11 +57,15 @@ class LocalManager(CharmCloudManager):
     create_launch_template = terminate_fleet = create_placement_group
 
     async def write_nodelist_file(self, path, gpu_enabled=False):
+        self.nodelist = [i['instance_id'] for i in self.active_instances]
         return self.active_instances[0]
 
     async def run_command(self, command, public_ip, output_file=None, capture_output=False):
         if '.ssh/config' in command:
             return 0
+        if '/sshrun ' in command and hasattr(self, 'nodelist'):
+            now = [i['instance_id'] for i in self.active_instances]
+            assert self.nodelist == now, f'started on {self.nodelist}, not {now}'
         command = command.replace('/home/ec2-user/charm/local', work)
         out = open(output_file + '.out', 'w') if output_file else asyncio.subprocess.PIPE
         proc = await asyncio.create_subprocess_exec(
@@ -194,7 +198,9 @@ async def restart(port, replacement):
     run = asyncio.create_task(mgr.async_run(
         'ami', ['local'], 'c', [
             f'charmrun_elastic +p%(num_pes)d {example}/server -hold 99 -ckpt {ckpt} '
-            f'+balancer GreedyRefineCentralLB ++nodelist x ++server ++server-port {port}'],
+            f'+balancer GreedyRefineCentralLB ++nodelist x ++server ++server-port {port}',
+            f'charmrun_elastic +p%(num_pes)d {example}/server ++nodelist x ++server '
+            f'++server-port {port + 2}'],
         subnet_ids=['x'], output_file=f'{work}/{output}', env='LCI_ATTR_BACKEND=ofi',
         build='local', monitor_interval=0.2, interruption_give_up=4,
         restart_args=f'+restart {ckpt} +balancer GreedyRefineCentralLB'))
@@ -225,6 +231,11 @@ async def restart(port, replacement):
                     lambda: [i['instance_id'] for i in mgr.active_instances] == ['master', 'a', 'f'])
         await LocalManager.run_command(mgr, f'{mgr.client_path} 127.0.0.1 {port} quit',
                                        'master', capture_output=True)
+        await until('the next command runs on the instances there are now',
+                    lambda: run.done() or 'server: ready, 3 PEs' in job_output(f'{output}_1'))
+        if not run.done():
+            await LocalManager.run_command(
+                mgr, f'{mgr.client_path} 127.0.0.1 {port + 2} quit', 'master', capture_output=True)
         await asyncio.wait_for(run, 30)
     finally:
         run.cancel()

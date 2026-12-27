@@ -2220,18 +2220,19 @@ echo "EFS setup complete at $(date)"
                 # Newcomers need the same environment as the initial ranks.
                 self.newcomer_env = env
 
-            master = await self.write_nodelist_file('/tmp/nodelist', gpu_enabled=gpu_enabled)
-            # sshrun and the ranks accept the hosts' keys without asking.
-            await self.run_command(
-                "grep -qs StrictHostKeyChecking ~/.ssh/config || "
-                "{ printf 'Host *\\n  StrictHostKeyChecking no\\n' >> ~/.ssh/config; "
-                "chmod 600 ~/.ssh/config; }", master['public_dns'])
-
             # The runs to come: number, command, restart arguments.
             runs = [(i, command, '') for i, command in enumerate(commands)]
             while runs:
                 i, template, restart = runs.pop(0)
                 self.lost_instances = set()
+                # The instances may have changed during the previous run.
+                master = await self.write_nodelist_file('/tmp/nodelist', gpu_enabled=gpu_enabled)
+                # sshrun and the ranks accept the hosts' keys without asking.
+                await self.run_command(
+                    "grep -qs StrictHostKeyChecking ~/.ssh/config || "
+                    "{ printf 'Host *\\n  StrictHostKeyChecking no\\n' >> ~/.ssh/config; "
+                    "chmod 600 ~/.ssh/config; }", master['public_dns'])
+
                 # Calculate total processing units based on gpu_enabled flag
                 num_pes = sum(self._units(inst, gpu_enabled) for inst in self.active_instances)
                 command = template % {'num_pes': num_pes}
@@ -2315,8 +2316,6 @@ echo "EFS setup complete at $(date)"
                     self.retired_instances |= lost
                     self.active_instances = [inst for inst in self.active_instances
                                              if inst['instance_id'] not in lost]
-                    master = await self.write_nodelist_file('/tmp/nodelist',
-                                                            gpu_enabled=gpu_enabled)
                     runs.insert(0, (i, template, restart_args))
         finally:
             # Bounded: a task stuck on an unresponsive SSH channel must not
