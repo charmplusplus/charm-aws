@@ -6,7 +6,8 @@
 The job is examples/charm++/shrink_expand/server, on "instances" that are all
 this machine. Notices and fleet changes are set by the test; the monitor, the
 requests, the coordinator and the processes are the real ones. lcrun stands in
-for sshrun.
+for sshrun. A second job cannot obey a notice in time: it writes a checkpoint and
+exits, and async_run restarts it without the instance.
 """
 import asyncio
 import os
@@ -46,7 +47,22 @@ class LocalManager(CharmCloudManager):
         self.fleet, self.notices, self.recommended = {}, set(), set()
         self.terminated, self.requests = [], []
 
+    def launch(self, **kwargs):
+        self.active_instances = [instance('master', 1), instance('a', 1), instance('b', 1)]
+        return 'fleet'
+
+    def create_placement_group(self, *args, **kwargs):
+        pass
+
+    create_launch_template = terminate_fleet = create_placement_group
+
+    async def write_nodelist_file(self, path, gpu_enabled=False):
+        return self.active_instances[0]
+
     async def run_command(self, command, public_ip, output_file=None, capture_output=False):
+        if '.ssh/config' in command:
+            return 0
+        command = command.replace('/home/ec2-user/charm/local', work)
         out = open(output_file + '.out', 'w') if output_file else asyncio.subprocess.PIPE
         proc = await asyncio.create_subprocess_exec(
             'bash', '-c', command, stdin=asyncio.subprocess.DEVNULL,
@@ -60,8 +76,9 @@ class LocalManager(CharmCloudManager):
             return {'exit_status': proc.returncode, 'stdout': text, 'stderr': ''}
         return proc.returncode
 
-    async def request_rescale(self, master, app_info, target, keep, timeout):
-        reply = await super().request_rescale(master, app_info, target, keep, timeout)
+    async def request_rescale(self, master, app_info, target, keep, timeout, give_up=0):
+        reply = await super().request_rescale(master, app_info, target, keep, timeout,
+                                              give_up)
         self.requests.append((target, keep, reply.split()[0]))
         return reply
 
@@ -88,9 +105,9 @@ class LocalManager(CharmCloudManager):
         self.terminated += [i['instance_id'] for i in instances]
 
 
-def job_output():
+def job_output(name='job'):
     try:
-        with open(f'{work}/job.out') as f:
+        with open(f'{work}/{name}.out') as f:
             return f.read()
     except FileNotFoundError:
         return ''
@@ -158,7 +175,37 @@ async def main():
     tail = job_output().splitlines()[-1]
     if status != 0:
         raise SystemExit(f'test_local: FAILED: the job exited with {status}: {tail}')
+    await restart()
     print(f'test_local: PASSED ({tail})')
+
+
+async def restart():
+    """No load balancing step runs (-hold 99), so the notice's request expires."""
+    mgr = LocalManager()
+    mgr.COORDINATOR_LOG = f'{work}/coordinator2.log'
+    port = PORT + 1
+    time.sleep = lambda seconds: None  # async_run waits for EC2 with it
+    run = asyncio.create_task(mgr.async_run(
+        'ami', ['local'], 'c', [
+            f'charmrun_elastic +p%(num_pes)d {example}/server -hold 99 -ckpt {work}/ckpt '
+            f'+balancer GreedyRefineCentralLB ++nodelist x ++server ++server-port {port}'],
+        subnet_ids=['x'], output_file=f'{work}/run', env='LCI_ATTR_BACKEND=ofi',
+        build='local', monitor_interval=0.2, interruption_give_up=1,
+        restart_args=f'+restart {work}/ckpt +balancer GreedyRefineCentralLB'))
+    try:
+        await until('the second job runs', lambda: 'server: ready, 3 PEs' in job_output('run_0'))
+        mgr.notices.add('b')
+        await until('a notice that cannot be obeyed leads to a checkpoint',
+                    lambda: 'server: checkpoint written' in job_output('run_0'))
+        await until('the job restarts without the instance',
+                    lambda: 'server: ready, 2 PEs' in job_output('run_0_restart'))
+        assert mgr.requests == [(2, '110', 'EXPIRED')], mgr.requests
+        assert [i['instance_id'] for i in mgr.active_instances] == ['master', 'a']
+        await LocalManager.run_command(mgr, f'{mgr.client_path} 127.0.0.1 {port} quit',
+                                       'master', capture_output=True)
+        await asyncio.wait_for(run, 30)
+    finally:
+        run.cancel()
 
 
 try:

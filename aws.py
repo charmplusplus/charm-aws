@@ -27,6 +27,7 @@ class CharmCloudManager:
         self.region_name = region_name
         self.active_instances = []
         self.interrupted_instances = []
+        self.lost_instances = set()  # to be reclaimed; the job could not leave them
 
         # Capacity rebalancing state (see monitor_instances).
         # Job members with an EC2 rebalance recommendation: instance_id ->
@@ -1556,6 +1557,12 @@ class CharmCloudManager:
                 self.newcomer_spawn_times[instance_id] = self._last_newcomer_spawn
                 print(f"Spawned {num_new_pes} newcomer process(es) on {instance_id}")
 
+    @staticmethod
+    def wrote_checkpoint(output_file):
+        """Whether the program that wrote this output wrote a disk checkpoint."""
+        with open(f"{output_file}.out", errors='replace') as f:
+            return any('Checkpoint to disk finished' in line for line in f)
+
     def launch_command(self, app_info, num_pes, master_ip, build_dir, nodelist, env=''):
         """
         The shell command, for the master, that starts the coordinator and the
@@ -1579,12 +1586,14 @@ class CharmCloudManager:
             f"status=$?; kill $coord; exit $status; }}")
 
     RESCALE_REPLY_RE = re.compile(
-        r'^client: rescale: ((?:CARRIED_OUT|SUPERSEDED|REFUSED).*)$', re.M)
+        r'^client: rescale: ((?:CARRIED_OUT|SUPERSEDED|REFUSED|EXPIRED).*)$', re.M)
 
-    async def request_rescale(self, master, app_info, target, keep, timeout):
+    async def request_rescale(self, master, app_info, target, keep, timeout, give_up=0):
         """
         Send one request to the job and wait for its reply, which comes when
-        the request has been carried out or refused.
+        the request has been carried out or refused, or was not carried out
+        within `give_up` seconds (0: no limit). The program is then told to
+        write a checkpoint and exit (CkRescaleOnExpired).
 
         Returns:
             str: the reply, or what went wrong. It starts with CARRIED_OUT if
@@ -1594,7 +1603,7 @@ class CharmCloudManager:
                          "/home/ec2-user/charm/examples/charm++/shrink_expand/client")
         result = await self.run_command(
             f"{client} {master['private_ip']} {app_info['ccs_port']} "
-            f"rescale {target} {keep} {timeout}",
+            f"rescale {target} {keep} {timeout} {give_up}",
             master['public_dns'], capture_output=True)
         reply = self.RESCALE_REPLY_RE.search(result['stdout'])
         if reply:
@@ -1602,7 +1611,7 @@ class CharmCloudManager:
         return f"no reply: {(result['stdout'] + result['stderr']).strip()}"
 
     async def send_signal(self, master, interrupted_instances, new_instances, app_info,
-                          gpu_enabled=False, timeout=600):
+                          gpu_enabled=False, timeout=600, give_up=0):
         """
         Request one rescaling operation that removes the PEs of
         `interrupted_instances` (instance IDs) and admits `new_instances`
@@ -1614,6 +1623,8 @@ class CharmCloudManager:
         updates active_instances only if the rescale was carried out. If a
         request that removes and adds is refused, one that only removes
         follows, since the instances to remove may be about to disappear.
+        `give_up`: see request_rescale. If the request was not carried out in
+        that time, the instances to remove are noted in self.lost_instances.
 
         Returns:
             dict: {'removed': [records of the removed instances],
@@ -1647,11 +1658,14 @@ class CharmCloudManager:
         for added in attempts:
             target = (total_active_units - len(killed_pes)
                       + sum(self._units(i, gpu_enabled) for i in added))
-            reply = await self.request_rescale(master, app_info, target, keep, timeout)
+            reply = await self.request_rescale(master, app_info, target, keep, timeout,
+                                               give_up)
             print(f"Rescale from {total_active_units} to {target} PEs: {reply}")
             if not reply.startswith('REFUSED'):
                 break
         if not reply.startswith('CARRIED_OUT'):
+            if give_up and reply.startswith(('EXPIRED', 'REFUSED')):
+                self.lost_instances = set(interrupted_instances)
             return {'removed': [], 'added': [], 'reply': reply}
 
         removed_ids = set(interrupted_instances)
@@ -1815,7 +1829,8 @@ class CharmCloudManager:
     async def monitor_instances(self, fleet_id, app_info, timeout=10, setup_command=None,
                                  gpu_enabled=False, capacity_rebalance=False,
                                  rebalance_timeout=120,
-                                 rescale_timeout=600, push_files=None):
+                                 rescale_timeout=600, push_files=None,
+                                 interruption_give_up=60):
         """
         Watch the fleet every `timeout` seconds and rescale the application in
         response to spot interruptions and new capacity.
@@ -1875,7 +1890,7 @@ class CharmCloudManager:
                                                      push_files=push_files))
 
                     # 4. Rescale now, or keep deferring.
-                    if inflight is None:
+                    if inflight is None and not self.lost_instances:
                         plan = self.plan_rescale(capacity_rebalance, rebalance_timeout)
                         if plan is not None:
                             reason, remove, add = plan
@@ -1888,7 +1903,10 @@ class CharmCloudManager:
                                     self.send_signal(master, remove, add,
                                                      app_info=app_info,
                                                      gpu_enabled=gpu_enabled,
-                                                     timeout=rescale_timeout))}
+                                                     timeout=rescale_timeout,
+                                                     give_up=interruption_give_up
+                                                     if reason == 'interruption notice'
+                                                     else 0))}
                         else:
                             members = {i['instance_id'] for i in self.active_instances}
                             at_risk = [iid for iid in self.rebalance_instances
@@ -1942,7 +1960,9 @@ class CharmCloudManager:
             env='',
             push_files=None,
             tags=None,
-            max_hours=None
+            max_hours=None,
+            interruption_give_up=60,
+            restart_args=''
     ):
         """
         Create a clustered EC2 fleet with a mix of on-demand and spot instances.
@@ -1979,6 +1999,16 @@ class CharmCloudManager:
                 instance, replacements included, before it runs anything;
                 e.g. an application newer than the image's
             tags (dict): Tags put on every resource created
+            interruption_give_up (int): Seconds after an interruption notice is
+                seen in which the job must have left the instance; after them
+                the program is told to write a checkpoint and exit. AWS gives
+                120 s from the notice, of which up to monitor_interval have
+                passed when it is seen (default: 60)
+            restart_args (str): Arguments with which the program goes on from
+                that checkpoint, e.g. '+restart /mnt/efs/ckpt +balancer
+                GreedyRefineCentralLB'. They replace the program's arguments.
+                The directory must be on a shared file system. If empty, the
+                program is not restarted
             max_hours (float): EC2 deletes the fleet and its instances after
                 this time, even if this program has died
         """
@@ -2182,10 +2212,14 @@ echo "EFS setup complete at $(date)"
                 "{ printf 'Host *\\n  StrictHostKeyChecking no\\n' >> ~/.ssh/config; "
                 "chmod 600 ~/.ssh/config; }", master['public_dns'])
 
-            for i, command in enumerate(commands):
+            # The runs to come: number, command, restart arguments.
+            runs = [(i, command, '') for i, command in enumerate(commands)]
+            while runs:
+                i, template, restart = runs.pop(0)
+                self.lost_instances = set()
                 # Calculate total processing units based on gpu_enabled flag
                 num_pes = sum(self._units(inst, gpu_enabled) for inst in self.active_instances)
-                command = command % {'num_pes': num_pes}
+                command = template % {'num_pes': num_pes}
 
                 # Parse app binary, args, and CCS port — needed later for spawning newcomers
                 app_info = self.parse_charmrun_command(command)
@@ -2202,13 +2236,16 @@ echo "EFS setup complete at $(date)"
                     await asyncio.gather(*(self.run_command(setup_command, inst['public_dns'])
                                            for inst in self.active_instances))
 
+                if restart:
+                    app_info['app_args'] = restart.split()
                 launch_cmd = self.launch_command(
                     app_info, num_pes, master['private_ip'],
                     f"/home/ec2-user/charm/{build}", '/tmp/nodelist', env)
 
+                run_output = f"{output_file}_{i}" + ('_restart' if restart else '')
                 # run it on the master node
                 run_task = asyncio.create_task(self.run_command(launch_cmd, master['public_dns'],
-                                                                output_file=f"{output_file}_{i}"))
+                                                                output_file=run_output))
                 monitor_task = asyncio.create_task(
                     self.monitor_instances(
                         fleet_id,
@@ -2218,7 +2255,8 @@ echo "EFS setup complete at $(date)"
                         gpu_enabled=gpu_enabled,
                         capacity_rebalance=capacity_rebalance,
                         rebalance_timeout=rebalance_timeout,
-                        push_files=push_files
+                        push_files=push_files,
+                        interruption_give_up=interruption_give_up
                     )
                 )
                 # Stream the coordinator log from the master back to a local file.
@@ -2253,6 +2291,18 @@ echo "EFS setup complete at $(date)"
                     task.cancel()
                 run_task = monitor_task = coord_log_task = None
                 print("Task was cancelled successfully")
+
+                if (self.lost_instances and restart_args
+                        and self.wrote_checkpoint(run_output)):
+                    # Go on without the instances that are being reclaimed.
+                    lost = self.lost_instances
+                    print(f"Restarting without {sorted(lost)}")
+                    self.retired_instances |= lost
+                    self.active_instances = [inst for inst in self.active_instances
+                                             if inst['instance_id'] not in lost]
+                    master = await self.write_nodelist_file('/tmp/nodelist',
+                                                            gpu_enabled=gpu_enabled)
+                    runs.insert(0, (i, template, restart_args))
         finally:
             # Bounded: a task stuck on an unresponsive SSH channel must not
             # keep the fleet from being terminated.
@@ -2291,7 +2341,9 @@ echo "EFS setup complete at $(date)"
             env='',
             push_files=None,
             tags=None,
-            max_hours=None
+            max_hours=None,
+            interruption_give_up=60,
+            restart_args=''
     ):
         asyncio.run(self.async_run(
             ami_id=ami_id,
@@ -2318,7 +2370,9 @@ echo "EFS setup complete at $(date)"
             env=env,
             push_files=push_files,
             tags=tags,
-            max_hours=max_hours
+            max_hours=max_hours,
+            interruption_give_up=interruption_give_up,
+            restart_args=restart_args
         ))
 
     def terminate_fleet(self, fleet_id, terminate_instances=True):

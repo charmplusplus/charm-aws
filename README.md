@@ -5,7 +5,9 @@ keeps it running as the fleet changes. When a spot instance is about to go
 away, or new capacity arrives, it asks the running job to shrink, expand, or do
 both at once. The job is never checkpointed to disk or restarted: surviving
 processes keep their state, departing ones hand off their objects, and new
-processes join in place.
+processes join in place. Only if a job cannot leave an instance in time after
+an interruption notice does it write a disk checkpoint, from which it is
+restarted without the instance (`interruption_give_up`, `restart_args`).
 
 This branch targets the Reconverse runtime over LCI (Charm++
 `paw-atm26-shrinkexpand`, LCI `reconfigure-peers` from
@@ -41,7 +43,9 @@ Two new `run()` parameters: `tags` are put on every resource created, and after
 The instance profile `charm-instance-profile2` is no longer created, since
 nothing on the instances uses AWS credentials.
 
-`test_local.py` runs the monitor against a real job on one machine without AWS.
+`test_local.py` runs the monitor against a real job on one machine without AWS,
+and then a job that cannot obey a notice in time and is restarted from its
+checkpoint.
 
 ## Contents
 
@@ -295,7 +299,7 @@ unchanged when joining.
 
    | Trigger | What the rescale does |
    |---|---|
-   | An interruption notice on a member | Removes it at once (emergency override), admitting any ready replacements in the same operation |
+   | An interruption notice on a member | Removes it at once (emergency override), admitting any ready replacements in the same operation. If the job has not left it after `interruption_give_up` seconds, the runtime withdraws the request and tells the program (`CkRescaleOnExpired`), which writes a checkpoint and exits; with `restart_args` it is started again on the other instances |
    | Every at-risk member has a ready replacement | One combined swap: the at-risk members out, their replacements in |
    | `rebalance_timeout` seconds since the oldest outstanding recommendation | Ready replacements take the place of the oldest at-risk members; at-risk members without one keep running |
    | Ready capacity with no at-risk member to wait for | Admitted at once (an expand) |
@@ -330,6 +334,8 @@ aws ec2 modify-fleet --fleet-id fleet-... \
 | `capacity_rebalance` | True | Proactive replacement and deferred, combined rescales (see above) |
 | `rebalance_timeout` | 120 | Seconds after the oldest recommendation before ready replacements go in without waiting for the rest |
 | `monitor_interval` | 30 | Seconds between monitor polls. An interruption notice gives 2 minutes; 10 is a good choice |
+| `interruption_give_up` | 60 | Seconds after a notice is seen in which the job must have left the instance. Up to `monitor_interval` of the 2 minutes have passed by then. Needs a program that registers `CkRescaleOnExpired`, and a Charm++ whose CCS client takes a give-up time |
+| `restart_args` | `''` | Arguments with which the program goes on from its checkpoint, e.g. `+restart /mnt/efs/ckpt +balancer GreedyRefineCentralLB`; the directory must be on a shared file system. Empty: no restart |
 | `build` | `'reconverse-linux-arm8'` | Build directory under `~/charm` holding `bin/charm_coordinator` |
 | `env` | `''` | Environment for the ranks and for newcomers |
 | `push_files` | None | `(local, remote)` pairs copied to every instance, replacements included, before it runs anything, e.g. a newer `charmrun_elastic` |
