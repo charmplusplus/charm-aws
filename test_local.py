@@ -45,7 +45,7 @@ class LocalManager(CharmCloudManager):
         self.newcomer_register_wait = 1
         self.instance_poll_interval = 0.2
         self.fleet, self.notices, self.recommended = {}, set(), set()
-        self.terminated, self.requests = [], []
+        self.terminated, self.requests, self.sent = [], [], 0
 
     def launch(self, **kwargs):
         self.active_instances = [instance('master', 1), instance('a', 1), instance('b', 1)]
@@ -77,6 +77,7 @@ class LocalManager(CharmCloudManager):
         return proc.returncode
 
     async def request_rescale(self, master, app_info, target, keep, timeout, give_up=0):
+        self.sent += 1
         reply = await super().request_rescale(master, app_info, target, keep, timeout,
                                               give_up)
         self.requests.append((target, keep, reply.split()[0]))
@@ -190,17 +191,24 @@ async def restart():
             f'charmrun_elastic +p%(num_pes)d {example}/server -hold 99 -ckpt {work}/ckpt '
             f'+balancer GreedyRefineCentralLB ++nodelist x ++server ++server-port {port}'],
         subnet_ids=['x'], output_file=f'{work}/run', env='LCI_ATTR_BACKEND=ofi',
-        build='local', monitor_interval=0.2, interruption_give_up=1,
+        build='local', monitor_interval=0.2, interruption_give_up=4,
         restart_args=f'+restart {work}/ckpt +balancer GreedyRefineCentralLB'))
     try:
         await until('the second job runs', lambda: 'server: ready, 3 PEs' in job_output('run_0'))
         mgr.notices.add('b')
+        # Its replacement waits to join the first run when that ends.
+        await until('the request is sent', lambda: mgr.sent == 1)
+        mgr.fleet['f'] = instance('f', 1)
+        await until('the replacement waits', lambda: mgr.replacement_instances)
         await until('a notice that cannot be obeyed leads to a checkpoint',
                     lambda: 'server: checkpoint written' in job_output('run_0'))
         await until('the job restarts without the instance',
                     lambda: 'server: ready, 2 PEs' in job_output('run_0_restart'))
-        assert mgr.requests == [(2, '110', 'EXPIRED')], mgr.requests
-        assert [i['instance_id'] for i in mgr.active_instances] == ['master', 'a']
+        assert mgr.requests[0] == (2, '110', 'EXPIRED'), mgr.requests
+        assert [i['instance_id'] for i in mgr.active_instances] == ['master', 'a'] or \
+            [i['instance_id'] for i in mgr.active_instances] == ['master', 'a', 'f']
+        await until('its replacement joins the restarted job',
+                    lambda: [i['instance_id'] for i in mgr.active_instances] == ['master', 'a', 'f'])
         await LocalManager.run_command(mgr, f'{mgr.client_path} 127.0.0.1 {port} quit',
                                        'master', capture_output=True)
         await asyncio.wait_for(run, 30)
